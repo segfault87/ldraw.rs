@@ -11,7 +11,7 @@ var<uniform> projection: ProjectionData;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) normal: vec4<f32>,
     @location(2) color: vec4<f32>,
 }
 
@@ -50,7 +50,7 @@ fn vs(
         instanceModelMatrix[1].xyz,
         instanceModelMatrix[2].xyz,
     );
-    var transformedNormal = vertex.normal;
+    var transformedNormal = vertex.normal.xyz;
     transformedNormal /= vec3<f32>(
         dot(instanceNormalMatrix[0], instanceNormalMatrix[0]),
         dot(instanceNormalMatrix[1], instanceNormalMatrix[1]),
@@ -61,12 +61,13 @@ fn vs(
     var mvPosition = vec4<f32>(vertex.position, 1.0);
     mvPosition = projection.viewMatrix * projection.modelMatrix * instanceModelMatrix * mvPosition;
 
-    if (vertex.color.x < -1.0) {
-        out.color = instance.instanceEdgeColor;
-    } else if (vertex.color.x < 0.0) {
-        out.color = instance.instanceColor;
-    } else {
+    // Alpha 0 marks a placeholder: red 0 = instance color, red 1 = instance edge color.
+    if (vertex.color.a > 0.0) {
         out.color = vertex.color;
+    } else if (vertex.color.r > 0.5) {
+        out.color = instance.instanceEdgeColor;
+    } else {
+        out.color = instance.instanceColor;
     }
     out.normal = normalize(projection.normalMatrix * transformedNormal);
     out.normal.y *= -1.0;

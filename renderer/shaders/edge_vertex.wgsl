@@ -11,7 +11,7 @@ var<uniform> projection: ProjectionData;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
-    @location(1) color: vec3<f32>,
+    @location(1) color: vec4<f32>,
 }
 
 struct InstanceInput {
@@ -45,12 +45,13 @@ fn vs(
     var color = instance.instanceColor;
     var edgeColor = instance.instanceEdgeColor;
 
-    if (vertex.color.x < -1.0) {
+    // Alpha 0 marks a placeholder: red 0 = instance color, red 1 = instance edge color.
+    if (vertex.color.a > 0.0) {
+        out.color = vertex.color;
+    } else if (vertex.color.r > 0.5) {
         out.color = edgeColor;
-    } else if (vertex.color.x < 0.0) {
-        out.color = color;
     } else {
-        out.color = vec4<f32>(vertex.color, 1.0);
+        out.color = color;
     }
 
     var mvPosition = vec4<f32>(vertex.position, 1.0);

@@ -14,7 +14,7 @@ struct VertexInput {
     @location(1) control1: vec3<f32>,
     @location(2) control2: vec3<f32>,
     @location(3) direction: vec3<f32>,
-    @location(4) color: vec3<f32>,
+    @location(4) color: vec4<f32>,
 }
 
 struct InstanceInput {
@@ -73,12 +73,13 @@ fn vs(
     var color = instance.instanceColor;
     var edgeColor = instance.instanceEdgeColor;
 
-    if (vertex.color.x < -1.0) {
+    // Alpha 0 marks a placeholder: red 0 = instance color, red 1 = instance edge color.
+    if (vertex.color.a > 0.0) {
+        out.color = vertex.color;
+    } else if (vertex.color.r > 0.5) {
         out.color = edgeColor;
-    } else if (vertex.color.x < 0.0) {
-        out.color = color;
     } else {
-        out.color = vec4<f32>(vertex.color, 1.0);
+        out.color = color;
     }
 
     var mvPosition = vec4<f32>(vertex.position, 1.0);

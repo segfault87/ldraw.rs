@@ -1,9 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use ldraw::{
-    Vector4,
-    color::{ColorCatalog, ColorReference},
-};
+use ldraw::color::{ColorCatalog, ColorReference, Rgba};
 use ldraw_ir::{
     geometry::BoundingBox3,
     part::{self as part_ir, EDGE_COLOR_COMPLEMENT, EDGE_COLOR_CURRENT, EDGE_COLOR_USE_EDGE},
@@ -38,12 +35,31 @@ fn create_index_buffer(
     }
 }
 
-/// Decodes an edge color encoded by `ldraw_ir::part::encode_edge_color` into vertex color
-/// data. Negative values are sentinels resolved in the shader from instance colors.
-fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [f32; 3] {
+/// Vertex color attribute (`Unorm8x4`) shared by mesh and edge vertices.
+///
+/// Alpha 0 marks a placeholder resolved in the vertex shader: red 0 means the instance's
+/// main color, red 255 means the instance's edge color. Real colors always have alpha > 0.
+const VERTEX_COLOR_CURRENT: [u8; 4] = [0, 0, 0, 0];
+const VERTEX_COLOR_COMPLEMENT: [u8; 4] = [255, 0, 0, 0];
+
+fn vertex_color(rgba: &Rgba) -> [u8; 4] {
+    [rgba.red(), rgba.green(), rgba.blue(), rgba.alpha().max(1)]
+}
+
+fn mesh_vertex_color(color: &ColorReference) -> [u8; 4] {
+    match color {
+        ColorReference::Current => VERTEX_COLOR_CURRENT,
+        ColorReference::Complement => VERTEX_COLOR_COMPLEMENT,
+        ColorReference::Color(c) => vertex_color(&c.color),
+        ColorReference::Unknown(_) | ColorReference::Unresolved(_) => [0, 0, 0, 255],
+    }
+}
+
+/// Decodes an edge color encoded by `ldraw_ir::part::encode_edge_color` into a vertex color.
+fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [u8; 4] {
     match id {
-        EDGE_COLOR_CURRENT => [-1.0; 3],
-        EDGE_COLOR_COMPLEMENT => [-2.0; 3],
+        EDGE_COLOR_CURRENT => VERTEX_COLOR_CURRENT,
+        EDGE_COLOR_COMPLEMENT => VERTEX_COLOR_COMPLEMENT,
         _ => match colors.get(&(id & !EDGE_COLOR_USE_EDGE)) {
             Some(color) => {
                 let c = if id & EDGE_COLOR_USE_EDGE != 0 {
@@ -51,15 +67,79 @@ fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [f32; 3] {
                 } else {
                     &color.color
                 };
-                [
-                    c.red() as f32 / 255.0,
-                    c.green() as f32 / 255.0,
-                    c.blue() as f32 / 255.0,
-                ]
+                // Edges are always drawn opaque.
+                [c.red(), c.green(), c.blue(), 255]
             }
-            None => [0.0; 3],
+            None => [0, 0, 0, 255],
         },
     }
+}
+
+/// Packs a unit vector into `Snorm16x4`.
+fn pack_normal(n: &[f32]) -> [i16; 4] {
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+    [q(n[0]), q(n[1]), q(n[2]), 0]
+}
+
+fn vec3(buffer: &part_ir::VertexBuffer, index: usize) -> [f32; 3] {
+    [
+        buffer.0[index * 3],
+        buffer.0[index * 3 + 1],
+        buffer.0[index * 3 + 2],
+    ]
+}
+
+/// 24 bytes: position, normal (`Snorm16x4`, w unused), color (`Unorm8x4`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct MeshVertex {
+    position: [f32; 3],
+    normal: [i16; 4],
+    color: [u8; 4],
+}
+
+impl MeshVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Snorm16x4,
+        2 => Unorm8x4,
+    ];
+}
+
+/// 16 bytes: position, color (`Unorm8x4`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct EdgeVertex {
+    position: [f32; 3],
+    color: [u8; 4],
+}
+
+impl EdgeVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Unorm8x4,
+    ];
+}
+
+/// 52 bytes: position, two control points, line direction, color (`Unorm8x4`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct OptionalEdgeVertex {
+    position: [f32; 3],
+    control_1: [f32; 3],
+    control_2: [f32; 3],
+    direction: [f32; 3],
+    color: [u8; 4],
+}
+
+impl OptionalEdgeVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x3,
+        3 => Float32x3,
+        4 => Unorm8x4,
+    ];
 }
 
 pub struct MeshBuffer {
@@ -76,20 +156,18 @@ pub struct MeshBuffer {
     pub index_length: u32,
 }
 
-#[derive(Eq, PartialEq, Hash)]
-struct MeshVertexIndex {
-    vertex: usize,
-    normal: usize,
-    color: ColorReference,
-}
+/// Key for deduplicating GPU mesh vertices: (mesh vertex table index, color code).
+type MeshVertexKey = (u32, u32);
 
 impl MeshBuffer {
+    #[allow(clippy::too_many_arguments)]
     fn expand(
         metadata: &part_ir::PartMetadata,
-        vertices: &mut Vec<f32>,
+        vertices: &mut Vec<MeshVertex>,
         index: &mut Vec<u32>,
-        index_table: &mut HashMap<MeshVertexIndex, u32>,
+        index_table: &mut HashMap<MeshVertexKey, u32>,
         vertex_buffer: &part_ir::VertexBuffer,
+        mesh_vertices: &part_ir::MeshVertexTable,
         index_buffers: Vec<(ColorReference, &part_ir::MeshBuffer)>,
     ) -> Option<Range<u32>> {
         if index_buffers.is_empty() {
@@ -100,40 +178,30 @@ impl MeshBuffer {
         let mut end = start;
 
         for (color, buffer) in index_buffers {
-            if !buffer.is_valid() {
-                eprintln!(
-                    "{}: Corrupted mesh vertex buffer. skipping...",
-                    metadata.name
-                );
-                return None;
-            }
-
             end += buffer.len() as u32;
 
-            let color_array = match &color {
-                ColorReference::Current => vec![-1.0; 4],
-                ColorReference::Complement => vec![-2.0; 4],
-                ColorReference::Color(c) => {
-                    let color: Vector4 = c.color.into();
-                    vec![color.x, color.y, color.z, color.w]
-                }
-                ColorReference::Unknown(_) | ColorReference::Unresolved(_) => {
-                    vec![0.0, 0.0, 0.0, 1.0]
-                }
-            };
+            let vertex_color = mesh_vertex_color(&color);
+            let color_code = color.code();
 
-            for (vertex_idx, normal_idx) in buffer
-                .vertex_indices
-                .iter()
-                .zip(buffer.normal_indices.iter())
-            {
-                let vertex_idx = *vertex_idx as usize;
-                let normal_idx = *normal_idx as usize;
+            for &table_idx in buffer.indices.iter() {
+                let key = (table_idx, color_code);
+                if let Some(idx) = index_table.get(&key) {
+                    index.push(*idx);
+                    continue;
+                }
 
-                let vertex_range = vertex_idx * 3..vertex_idx * 3 + 3;
+                let Some((vertex_idx, normal_idx)) = mesh_vertices.get(table_idx) else {
+                    eprintln!(
+                        "{}: Corrupted mesh vertex table. skipping...",
+                        metadata.name
+                    );
+                    return None;
+                };
+                let vertex_idx = vertex_idx as usize;
+                let normal_idx = normal_idx as usize;
                 let normal_range = normal_idx * 3..normal_idx * 3 + 3;
 
-                if !vertex_buffer.check_range(&vertex_range)
+                if !vertex_buffer.check_range(&(vertex_idx * 3..vertex_idx * 3 + 3))
                     || !vertex_buffer.check_range(&normal_range)
                 {
                     eprintln!(
@@ -143,22 +211,14 @@ impl MeshBuffer {
                     return None;
                 }
 
-                let idx_key = MeshVertexIndex {
-                    vertex: vertex_idx,
-                    normal: normal_idx,
-                    color: color.clone(),
-                };
-
-                if let Some(idx) = index_table.get(&idx_key) {
-                    index.push(*idx);
-                } else {
-                    let idx_val = index_table.len() as u32;
-                    index_table.insert(idx_key, idx_val);
-                    vertices.extend(&vertex_buffer.0[vertex_range]);
-                    vertices.extend(&vertex_buffer.0[normal_range]);
-                    vertices.extend(&color_array);
-                    index.push(idx_val);
-                }
+                let idx_val = index_table.len() as u32;
+                index_table.insert(key, idx_val);
+                vertices.push(MeshVertex {
+                    position: vec3(vertex_buffer, vertex_idx),
+                    normal: pack_normal(&vertex_buffer.0[normal_range]),
+                    color: vertex_color,
+                });
+                index.push(idx_val);
             }
         }
 
@@ -176,6 +236,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             vec![(ColorReference::Current, &part.geometry.uncolored_mesh)],
         );
         let uncolored_without_bfc_range = Self::expand(
@@ -184,6 +245,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             vec![(
                 ColorReference::Current,
                 &part.geometry.uncolored_without_bfc_mesh,
@@ -195,6 +257,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             part.geometry
                 .colored_meshes
                 .iter()
@@ -217,6 +280,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             part.geometry
                 .colored_meshes
                 .iter()
@@ -239,6 +303,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             part.geometry
                 .colored_meshes
                 .iter()
@@ -261,6 +326,7 @@ impl MeshBuffer {
             &mut index,
             &mut index_lut,
             &part.geometry.vertex_buffer,
+            &part.geometry.mesh_vertices,
             part.geometry
                 .colored_meshes
                 .iter()
@@ -293,7 +359,7 @@ impl MeshBuffer {
             device,
             &format!("Index buffer for mesh data at {}", part.metadata.name),
             &index,
-            data.len() / 10,
+            data.len(),
         );
 
         MeshBuffer {
@@ -312,32 +378,16 @@ impl MeshBuffer {
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 10]>() as wgpu::BufferAddress,
+            array_stride: std::mem::size_of::<MeshVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 6]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
+            attributes: &MeshVertex::ATTRIBUTES,
         }
     }
 }
 
 #[derive(Eq, PartialEq, Hash)]
 struct EdgeVertexIndex {
-    vertex: usize,
+    vertex: u32,
     color: u32,
 }
 
@@ -352,7 +402,7 @@ pub struct EdgeBuffer {
 impl EdgeBuffer {
     fn expand(
         metadata: &part_ir::PartMetadata,
-        vertices: &mut Vec<f32>,
+        vertices: &mut Vec<EdgeVertex>,
         index: &mut Vec<u32>,
         index_table: &mut HashMap<EdgeVertexIndex, u32>,
         colors: &ColorCatalog,
@@ -368,33 +418,32 @@ impl EdgeBuffer {
             let start = index.len() as u32;
             let end = start + index_buffer.len() as u32;
 
-            for (vertex_idx, color_id) in index_buffer
-                .vertex_indices
-                .iter()
-                .zip(index_buffer.colors.iter())
-            {
-                let vertex_idx = *vertex_idx as usize;
-                let vertex_range = vertex_idx * 3..vertex_idx * 3 + 3;
-                if !vertex_buffer.check_range(&vertex_range) {
+            for (line, color_id) in index_buffer.lines() {
+                if !line
+                    .iter()
+                    .all(|v| vertex_buffer.check_range(&(*v as usize * 3..*v as usize * 3 + 3)))
+                {
                     eprintln!("{}: Corrupted edge buffer. skipping...", metadata.name);
                     return None;
                 }
 
-                let idx_key = EdgeVertexIndex {
-                    vertex: vertex_idx,
-                    color: *color_id,
-                };
+                for vertex_idx in line {
+                    let idx_key = EdgeVertexIndex {
+                        vertex: vertex_idx,
+                        color: color_id,
+                    };
 
-                if let Some(idx) = index_table.get(&idx_key) {
-                    index.push(*idx);
-                } else {
-                    let color = decode_edge_color(colors, *color_id);
-
-                    let idx_val = index_table.len() as u32;
-                    index_table.insert(idx_key, idx_val);
-                    vertices.extend(&vertex_buffer.0[vertex_range]);
-                    vertices.extend(&color);
-                    index.push(idx_val);
+                    if let Some(idx) = index_table.get(&idx_key) {
+                        index.push(*idx);
+                    } else {
+                        let idx_val = index_table.len() as u32;
+                        index_table.insert(idx_key, idx_val);
+                        vertices.push(EdgeVertex {
+                            position: vec3(vertex_buffer, vertex_idx as usize),
+                            color: decode_edge_color(colors, color_id),
+                        });
+                        index.push(idx_val);
+                    }
                 }
             }
 
@@ -429,7 +478,7 @@ impl EdgeBuffer {
                 device,
                 &format!("Index buffer for edge data at {}", part.metadata.name),
                 &index,
-                data.len() / 6,
+                data.len(),
             );
 
             Some(Self {
@@ -445,20 +494,9 @@ impl EdgeBuffer {
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 6]>() as wgpu::BufferAddress,
+            array_stride: std::mem::size_of::<EdgeVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
+            attributes: &EdgeVertex::ATTRIBUTES,
         }
     }
 }
@@ -471,7 +509,7 @@ pub struct OptionalEdgeBuffer {
 impl OptionalEdgeBuffer {
     fn expand(
         metadata: &part_ir::PartMetadata,
-        vertices: &mut Vec<f32>,
+        vertices: &mut Vec<OptionalEdgeVertex>,
         colors: &ColorCatalog,
         vertex_buffer: &part_ir::VertexBuffer,
         index_buffer: &part_ir::OptionalEdgeBuffer,
@@ -485,25 +523,14 @@ impl OptionalEdgeBuffer {
             );
             None
         } else {
-            let start = vertices.len() as u32 / 3;
+            let start = vertices.len() as u32;
             let end = start + index_buffer.len() as u32;
 
-            for i in 0..index_buffer.vertex_indices.len() {
-                let vertex_idx = index_buffer.vertex_indices[i] as usize;
-                let control_1_idx = index_buffer.control_1_indices[i] as usize;
-                let control_2_idx = index_buffer.control_2_indices[i] as usize;
-                let direction_idx = index_buffer.direction_indices[i] as usize;
-                let color_id = index_buffer.colors[i];
-
-                let vertex_range = vertex_idx * 3..vertex_idx * 3 + 3;
-                let control_1_range = control_1_idx * 3..control_1_idx * 3 + 3;
-                let control_2_range = control_2_idx * 3..control_2_idx * 3 + 3;
-                let direction_range = direction_idx * 3..direction_idx * 3 + 3;
-
-                if !vertex_buffer.check_range(&vertex_range)
-                    || !vertex_buffer.check_range(&control_1_range)
-                    || !vertex_buffer.check_range(&control_2_range)
-                    || !vertex_buffer.check_range(&direction_range)
+            for line in index_buffer.lines() {
+                let [v1, v2] = line.vertices;
+                if ![v1, v2, line.control_1, line.control_2]
+                    .iter()
+                    .all(|v| vertex_buffer.check_range(&(*v as usize * 3..*v as usize * 3 + 3)))
                 {
                     eprintln!(
                         "{}: Corrupted optional edge buffer. skipping...",
@@ -512,13 +539,24 @@ impl OptionalEdgeBuffer {
                     return None;
                 }
 
-                let color = decode_edge_color(colors, color_id);
+                let p1 = vec3(vertex_buffer, v1 as usize);
+                let p2 = vec3(vertex_buffer, v2 as usize);
+                let control_1 = vec3(vertex_buffer, line.control_1 as usize);
+                let control_2 = vec3(vertex_buffer, line.control_2 as usize);
+                // Both vertices carry the same line direction; the shader uses it to
+                // project the line into screen space.
+                let direction = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                let color = decode_edge_color(colors, line.color);
 
-                vertices.extend(&vertex_buffer.0[vertex_range]);
-                vertices.extend(&vertex_buffer.0[control_1_range]);
-                vertices.extend(&vertex_buffer.0[control_2_range]);
-                vertices.extend(&vertex_buffer.0[direction_range]);
-                vertices.extend(&color);
+                for position in [p1, p2] {
+                    vertices.push(OptionalEdgeVertex {
+                        position,
+                        control_1,
+                        control_2,
+                        direction,
+                        color,
+                    });
+                }
             }
 
             if start == end { None } else { Some(start..end) }
@@ -552,35 +590,9 @@ impl OptionalEdgeBuffer {
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 15]>() as wgpu::BufferAddress,
+            array_stride: std::mem::size_of::<OptionalEdgeVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 6]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 9]>() as wgpu::BufferAddress,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 12]>() as wgpu::BufferAddress,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
+            attributes: &OptionalEdgeVertex::ATTRIBUTES,
         }
     }
 }
@@ -651,9 +663,9 @@ mod tests {
         };
         let cur = ColorReference::Current;
         let comp = ColorReference::Complement;
-        assert_eq!(decode(&cur, &cur), [-1.0; 3]);
-        assert_eq!(decode(&comp, &cur), [-2.0; 3]);
-        assert_eq!(decode(&cur, &comp), [-2.0; 3]);
+        assert_eq!(decode(&cur, &cur), VERTEX_COLOR_CURRENT);
+        assert_eq!(decode(&comp, &cur), VERTEX_COLOR_COMPLEMENT);
+        assert_eq!(decode(&cur, &comp), VERTEX_COLOR_COMPLEMENT);
     }
 
     #[test]
@@ -665,21 +677,68 @@ mod tests {
         let red = color_ref(&colors, 4);
         let black = color_ref(&colors, 0);
         // 16 under red -> red main color
-        assert_eq!(decode(&ColorReference::Current, &red), [1.0, 0.0, 0.0]);
+        assert_eq!(decode(&ColorReference::Current, &red), [255, 0, 0, 255]);
         // 24 under red -> red edge color
-        assert_eq!(decode(&ColorReference::Complement, &red), [0.0, 0.0, 1.0]);
+        assert_eq!(decode(&ColorReference::Complement, &red), [0, 0, 255, 255]);
         // explicit black -> black main color, not a sentinel
-        assert_eq!(decode(&black, &red), [0.0, 0.0, 0.0]);
+        assert_eq!(decode(&black, &red), [0, 0, 0, 255]);
         // 24 under black -> black edge color
-        assert_eq!(decode(&ColorReference::Complement, &black), [1.0, 1.0, 1.0]);
+        assert_eq!(
+            decode(&ColorReference::Complement, &black),
+            [255, 255, 255, 255]
+        );
     }
 
     #[test]
     fn decode_legacy_codes() {
         // Files baked before the fix never set EDGE_COLOR_USE_EDGE; plain codes stay main color.
         let colors = catalog();
-        assert_eq!(decode_edge_color(&colors, 4), [1.0, 0.0, 0.0]);
-        assert_eq!(decode_edge_color(&colors, 0x8000_0000), [-1.0; 3]);
-        assert_eq!(decode_edge_color(&colors, 0x4000_0000), [-2.0; 3]);
+        assert_eq!(decode_edge_color(&colors, 4), [255, 0, 0, 255]);
+        assert_eq!(
+            decode_edge_color(&colors, 0x8000_0000),
+            VERTEX_COLOR_CURRENT
+        );
+        assert_eq!(
+            decode_edge_color(&colors, 0x4000_0000),
+            VERTEX_COLOR_COMPLEMENT
+        );
+    }
+
+    #[test]
+    fn vertex_sizes() {
+        assert_eq!(std::mem::size_of::<MeshVertex>(), 24);
+        assert_eq!(std::mem::size_of::<EdgeVertex>(), 16);
+        assert_eq!(std::mem::size_of::<OptionalEdgeVertex>(), 52);
+    }
+
+    #[test]
+    fn mesh_colors() {
+        let colors = catalog();
+        assert_eq!(
+            mesh_vertex_color(&ColorReference::Current),
+            VERTEX_COLOR_CURRENT
+        );
+        assert_eq!(
+            mesh_vertex_color(&ColorReference::Complement),
+            VERTEX_COLOR_COMPLEMENT
+        );
+        assert_eq!(mesh_vertex_color(&color_ref(&colors, 4)), [255, 0, 0, 255]);
+        // A real color never decodes as a placeholder, even with alpha 0.
+        let clear = ColorReference::Color(Color {
+            color: Rgba::new(0, 0, 0, 0),
+            ..Default::default()
+        });
+        assert_ne!(mesh_vertex_color(&clear)[3], 0);
+    }
+
+    #[test]
+    fn normals() {
+        assert_eq!(pack_normal(&[1.0, -1.0, 0.0]), [32767, -32767, 0, 0]);
+        assert_eq!(pack_normal(&[2.0, 0.0, 0.0])[0], 32767);
+        let n = [0.267_261_24_f32, 0.534_522_5, 0.801_783_7];
+        let p = pack_normal(&n);
+        for i in 0..3 {
+            assert!((p[i] as f32 / 32767.0 - n[i]).abs() < 1.0 / 32767.0);
+        }
     }
 }
