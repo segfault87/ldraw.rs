@@ -54,7 +54,7 @@ impl Context {
                 label: Some("Device Descriptor"),
                 required_features: wgpu::Features::POLYGON_MODE_LINE,
                 required_limits: wgpu::Limits::default(),
-                memory_hints: Default::default(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: Default::default(),
             })

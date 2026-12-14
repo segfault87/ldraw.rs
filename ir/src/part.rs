@@ -118,6 +118,33 @@ impl MeshBuffer {
     }
 }
 
+/// Encoding of `EdgeBuffer::colors` / `OptionalEdgeBuffer::colors`.
+///
+/// Unresolved color 16: use the instance's main color.
+pub const EDGE_COLOR_CURRENT: u32 = 0x8000_0000;
+/// Unresolved color 24: use the instance's edge color.
+pub const EDGE_COLOR_COMPLEMENT: u32 = 0x4000_0000;
+/// `code | EDGE_COLOR_USE_EDGE`: use the edge color of `code`.
+/// A plain `code` means the main color of `code`.
+pub const EDGE_COLOR_USE_EDGE: u32 = 0x2000_0000;
+
+pub fn encode_edge_color(color: &ColorReference, top: &ColorReference) -> u32 {
+    if color.is_current() {
+        match top.get_color() {
+            Some(c) => c.code,
+            None if top.is_complement() => EDGE_COLOR_COMPLEMENT,
+            None => EDGE_COLOR_CURRENT,
+        }
+    } else if color.is_complement() {
+        match top.get_color() {
+            Some(c) => c.code | EDGE_COLOR_USE_EDGE,
+            None => EDGE_COLOR_COMPLEMENT,
+        }
+    } else {
+        color.get_color().map_or(0, |c| c.code)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EdgeBuffer {
     pub vertex_indices: Vec<u32>,
@@ -134,23 +161,7 @@ impl EdgeBuffer {
     ) {
         self.vertex_indices.push(vertex_buffer.add(vec));
 
-        let code = if color.is_current() {
-            if let Some(c) = top.get_color() {
-                2 << 31 | c.code
-            } else {
-                2 << 30
-            }
-        } else if color.is_complement() {
-            if let Some(c) = top.get_color() {
-                c.code
-            } else {
-                2 << 29
-            }
-        } else if let Some(c) = color.get_color() {
-            2 << 31 | c.code
-        } else {
-            0
-        };
+        let code = encode_edge_color(color, top);
         self.colors.push(code);
     }
 
@@ -199,23 +210,7 @@ impl OptionalEdgeBuffer {
         self.direction_indices.push(vertex_buffer.add(d));
         self.direction_indices.push(vertex_buffer.add(d));
 
-        let code = if color.is_current() {
-            if let Some(c) = top.get_color() {
-                2 << 31 | c.code
-            } else {
-                2 << 30
-            }
-        } else if color.is_complement() {
-            if let Some(c) = top.get_color() {
-                c.code
-            } else {
-                2 << 29
-            }
-        } else if let Some(c) = color.get_color() {
-            2 << 31 | c.code
-        } else {
-            0
-        };
+        let code = encode_edge_color(color, top);
         self.colors.push(code);
         self.colors.push(code);
     }
@@ -981,4 +976,65 @@ pub fn bake_part_from_document(
 
 pub trait PartDimensionQuerier<P> {
     fn query_part_dimension(&self, alias: &P) -> Option<BoundingBox3>;
+}
+
+#[cfg(test)]
+mod tests {
+    use ldraw::color::{Color, ColorReference};
+
+    use super::*;
+
+    fn color(code: u32) -> ColorReference {
+        ColorReference::Color(Color {
+            code,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn edge_color_current() {
+        assert_eq!(encode_edge_color(&ColorReference::Current, &color(4)), 4);
+        assert_eq!(
+            encode_edge_color(&ColorReference::Current, &ColorReference::Current),
+            EDGE_COLOR_CURRENT
+        );
+        assert_eq!(
+            encode_edge_color(&ColorReference::Current, &ColorReference::Complement),
+            EDGE_COLOR_COMPLEMENT
+        );
+    }
+
+    #[test]
+    fn edge_color_complement() {
+        assert_eq!(
+            encode_edge_color(&ColorReference::Complement, &color(4)),
+            4 | EDGE_COLOR_USE_EDGE
+        );
+        assert_eq!(
+            encode_edge_color(&ColorReference::Complement, &ColorReference::Current),
+            EDGE_COLOR_COMPLEMENT
+        );
+    }
+
+    #[test]
+    fn edge_color_explicit() {
+        assert_eq!(encode_edge_color(&color(15), &color(4)), 15);
+        assert_eq!(encode_edge_color(&color(15), &ColorReference::Current), 15);
+        // Black (code 0) must not collide with any sentinel.
+        assert_eq!(encode_edge_color(&color(0), &ColorReference::Current), 0);
+        assert_eq!(
+            encode_edge_color(&ColorReference::Complement, &color(0)),
+            EDGE_COLOR_USE_EDGE
+        );
+        assert_ne!(EDGE_COLOR_USE_EDGE, EDGE_COLOR_CURRENT);
+        assert_ne!(EDGE_COLOR_USE_EDGE, EDGE_COLOR_COMPLEMENT);
+    }
+
+    #[test]
+    fn edge_color_unknown() {
+        assert_eq!(
+            encode_edge_color(&ColorReference::Unknown(9999), &color(4)),
+            0
+        );
+    }
 }

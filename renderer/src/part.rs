@@ -1,11 +1,66 @@
 use std::{collections::HashMap, ops::Range};
 
 use ldraw::{
-    color::{ColorCatalog, ColorReference},
     Vector4,
+    color::{ColorCatalog, ColorReference},
 };
-use ldraw_ir::{geometry::BoundingBox3, part as part_ir};
+use ldraw_ir::{
+    geometry::BoundingBox3,
+    part::{self as part_ir, EDGE_COLOR_COMPLEMENT, EDGE_COLOR_CURRENT, EDGE_COLOR_USE_EDGE},
+};
 use wgpu::util::DeviceExt;
+
+fn create_index_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    index: &[u32],
+    vertex_count: usize,
+) -> (wgpu::Buffer, wgpu::IndexFormat) {
+    if vertex_count <= u16::MAX as usize + 1 {
+        let shrunk: Vec<u16> = index.iter().map(|&i| i as u16).collect();
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(&shrunk),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wgpu::IndexFormat::Uint16,
+        )
+    } else {
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(index),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wgpu::IndexFormat::Uint32,
+        )
+    }
+}
+
+/// Decodes an edge color encoded by `ldraw_ir::part::encode_edge_color` into vertex color
+/// data. Negative values are sentinels resolved in the shader from instance colors.
+fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [f32; 3] {
+    match id {
+        EDGE_COLOR_CURRENT => [-1.0; 3],
+        EDGE_COLOR_COMPLEMENT => [-2.0; 3],
+        _ => match colors.get(&(id & !EDGE_COLOR_USE_EDGE)) {
+            Some(color) => {
+                let c = if id & EDGE_COLOR_USE_EDGE != 0 {
+                    &color.edge
+                } else {
+                    &color.color
+                };
+                [
+                    c.red() as f32 / 255.0,
+                    c.green() as f32 / 255.0,
+                    c.blue() as f32 / 255.0,
+                ]
+            }
+            None => [0.0; 3],
+        },
+    }
+}
 
 pub struct MeshBuffer {
     pub vertices: wgpu::Buffer,
@@ -107,11 +162,7 @@ impl MeshBuffer {
             }
         }
 
-        if start == end {
-            None
-        } else {
-            Some(start..end)
-        }
+        if start == end { None } else { Some(start..end) }
     }
 
     pub fn new(device: &wgpu::Device, part: &part_ir::Part) -> Self {
@@ -238,35 +289,12 @@ impl MeshBuffer {
 
         let index_length = index.len() as u32;
 
-        let (indices, index_format) = if data.len() / (3 * 10) < 2 << 16 {
-            let mut shrunk_data = vec![];
-            for item in index {
-                shrunk_data.push(item as u16);
-            }
-            (
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!(
-                        "Index buffer for mesh data at {}",
-                        part.metadata.name
-                    )),
-                    contents: bytemuck::cast_slice(&shrunk_data),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-                wgpu::IndexFormat::Uint16,
-            )
-        } else {
-            (
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!(
-                        "Index buffer for mesh data at {}",
-                        part.metadata.name
-                    )),
-                    contents: bytemuck::cast_slice(&index),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-                wgpu::IndexFormat::Uint32,
-            )
-        };
+        let (indices, index_format) = create_index_buffer(
+            device,
+            &format!("Index buffer for mesh data at {}", part.metadata.name),
+            &index,
+            data.len() / 10,
+        );
 
         MeshBuffer {
             vertices,
@@ -360,28 +388,7 @@ impl EdgeBuffer {
                 if let Some(idx) = index_table.get(&idx_key) {
                     index.push(*idx);
                 } else {
-                    let color = if *color_id == 2u32 << 30 {
-                        [-1.0, -1.0, -1.0]
-                    } else if *color_id == 2u32 << 29 {
-                        [-2.0, -2.0, -2.0]
-                    } else {
-                        match colors.get(&(color_id & 0x7fffffffu32)) {
-                            Some(color) => {
-                                let buf = if *color_id & 0x8000_0000 != 0 {
-                                    &color.edge
-                                } else {
-                                    &color.color
-                                };
-
-                                let r = buf.red() as f32 / 255.0;
-                                let g = buf.green() as f32 / 255.0;
-                                let b = buf.blue() as f32 / 255.0;
-
-                                [r, g, b]
-                            }
-                            None => [0.0, 0.0, 0.0],
-                        }
-                    };
+                    let color = decode_edge_color(colors, *color_id);
 
                     let idx_val = index_table.len() as u32;
                     index_table.insert(idx_key, idx_val);
@@ -391,11 +398,7 @@ impl EdgeBuffer {
                 }
             }
 
-            if start == end {
-                None
-            } else {
-                Some(start..end)
-            }
+            if start == end { None } else { Some(start..end) }
         }
     }
 
@@ -422,35 +425,12 @@ impl EdgeBuffer {
                 usage: wgpu::BufferUsages::VERTEX,
             });
 
-            let (indices, index_format) = if data.len() / (3 * 6) < 2 << 16 {
-                let mut shrunk_data = vec![];
-                for item in index {
-                    shrunk_data.push(item as u16);
-                }
-                (
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(&format!(
-                            "Index buffer for edge data at {}",
-                            part.metadata.name
-                        )),
-                        contents: bytemuck::cast_slice(&shrunk_data),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-                    wgpu::IndexFormat::Uint16,
-                )
-            } else {
-                (
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(&format!(
-                            "Index buffer for edge data at {}",
-                            part.metadata.name
-                        )),
-                        contents: bytemuck::cast_slice(&index),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
-                    wgpu::IndexFormat::Uint32,
-                )
-            };
+            let (indices, index_format) = create_index_buffer(
+                device,
+                &format!("Index buffer for edge data at {}", part.metadata.name),
+                &index,
+                data.len() / 6,
+            );
 
             Some(Self {
                 vertices,
@@ -532,28 +512,7 @@ impl OptionalEdgeBuffer {
                     return None;
                 }
 
-                let color = if color_id == 2u32 << 30 {
-                    [-1.0, -1.0, -1.0]
-                } else if color_id == 2u32 << 29 {
-                    [-2.0, -2.0, -2.0]
-                } else {
-                    match colors.get(&(color_id & 0x7fffffffu32)) {
-                        Some(color) => {
-                            let buf = if color_id & 0x8000_0000 != 0 {
-                                &color.edge
-                            } else {
-                                &color.color
-                            };
-
-                            let r = buf.red() as f32 / 255.0;
-                            let g = buf.green() as f32 / 255.0;
-                            let b = buf.blue() as f32 / 255.0;
-
-                            [r, g, b]
-                        }
-                        None => [0.0, 0.0, 0.0],
-                    }
-                };
+                let color = decode_edge_color(colors, color_id);
 
                 vertices.extend(&vertex_buffer.0[vertex_range]);
                 vertices.extend(&vertex_buffer.0[control_1_range]);
@@ -562,11 +521,7 @@ impl OptionalEdgeBuffer {
                 vertices.extend(&color);
             }
 
-            if start == end {
-                None
-            } else {
-                Some(start..end)
-            }
+            if start == end { None } else { Some(start..end) }
         }
     }
 
@@ -652,4 +607,79 @@ impl Part {
 
 pub trait PartQuerier<K> {
     fn get(&self, key: &K) -> Option<&Part>;
+}
+
+#[cfg(test)]
+mod tests {
+    use ldraw::color::{Color, ColorReference, Rgba};
+    use ldraw_ir::part::encode_edge_color;
+
+    use super::*;
+
+    fn catalog() -> ColorCatalog {
+        let mut colors = ColorCatalog::new();
+        colors.insert(
+            0,
+            Color {
+                code: 0,
+                color: Rgba::new(0, 0, 0, 255),
+                edge: Rgba::new(255, 255, 255, 255),
+                ..Default::default()
+            },
+        );
+        colors.insert(
+            4,
+            Color {
+                code: 4,
+                color: Rgba::new(255, 0, 0, 255),
+                edge: Rgba::new(0, 0, 255, 255),
+                ..Default::default()
+            },
+        );
+        colors
+    }
+
+    fn color_ref(colors: &ColorCatalog, code: u32) -> ColorReference {
+        ColorReference::Color(colors[&code].clone())
+    }
+
+    #[test]
+    fn decode_sentinels() {
+        let colors = catalog();
+        let decode = |c: &ColorReference, top: &ColorReference| {
+            decode_edge_color(&colors, encode_edge_color(c, top))
+        };
+        let cur = ColorReference::Current;
+        let comp = ColorReference::Complement;
+        assert_eq!(decode(&cur, &cur), [-1.0; 3]);
+        assert_eq!(decode(&comp, &cur), [-2.0; 3]);
+        assert_eq!(decode(&cur, &comp), [-2.0; 3]);
+    }
+
+    #[test]
+    fn decode_resolved_colors() {
+        let colors = catalog();
+        let decode = |c: &ColorReference, top: &ColorReference| {
+            decode_edge_color(&colors, encode_edge_color(c, top))
+        };
+        let red = color_ref(&colors, 4);
+        let black = color_ref(&colors, 0);
+        // 16 under red -> red main color
+        assert_eq!(decode(&ColorReference::Current, &red), [1.0, 0.0, 0.0]);
+        // 24 under red -> red edge color
+        assert_eq!(decode(&ColorReference::Complement, &red), [0.0, 0.0, 1.0]);
+        // explicit black -> black main color, not a sentinel
+        assert_eq!(decode(&black, &red), [0.0, 0.0, 0.0]);
+        // 24 under black -> black edge color
+        assert_eq!(decode(&ColorReference::Complement, &black), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn decode_legacy_codes() {
+        // Files baked before the fix never set EDGE_COLOR_USE_EDGE; plain codes stay main color.
+        let colors = catalog();
+        assert_eq!(decode_edge_color(&colors, 4), [1.0, 0.0, 0.0]);
+        assert_eq!(decode_edge_color(&colors, 0x8000_0000), [-1.0; 3]);
+        assert_eq!(decode_edge_color(&colors, 0x4000_0000), [-2.0; 3]);
+    }
 }
