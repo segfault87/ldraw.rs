@@ -5,8 +5,13 @@ authors = ["Park Joon-Kyu <segfault87@gmail.com>"]
 edition = "2024"
 
 [dependencies]
+rkyv = { version = "0.8.18", features = ["little_endian", "pointer_width_32", "aligned"] }
 cgmath.workspace = true
 serde.workspace = true
 kdtree = "~0.6"
+tokio.workspace = true
 ldraw = { path = "../ldraw" }
 uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "macros", "rt"] }

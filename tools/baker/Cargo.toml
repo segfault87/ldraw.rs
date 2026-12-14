@@ -5,7 +5,6 @@ authors = ["Park Joon-Kyu <segfault87@gmail.com>"]
 edition = "2024"
 
 [dependencies]
-bincode.workspace = true
 cgmath.workspace = true
 clap = "~2.33.0"
 futures.workspace = true

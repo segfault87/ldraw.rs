@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MeshGroupKey, geometry::BoundingBox3};
 
+mod format;
+
+pub use format::{
+    PART_FORMAT_VERSION, PartFormatError, read_part, read_part_async, write_part, write_part_async,
+};
+
 const NORMAL_BLEND_THRESHOLD: Rad<f32> = Rad(f32::consts::FRAC_PI_6);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -74,7 +80,7 @@ impl VertexBufferBuilder {
     }
 
     pub fn build(self) -> VertexBuffer {
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(self.vertices.len() * 3);
         for vertex in self.vertices.iter() {
             let vertex: &[f32; 3] = vertex.as_ref();
             result.extend(vertex);
@@ -83,38 +89,87 @@ impl VertexBufferBuilder {
     }
 }
 
+/// Unique (position, normal) pairs shared by all mesh buffers of a part.
+///
+/// Both fields index into the part's `VertexBuffer`. Vertices shared between triangles
+/// are stored once here, so each triangle corner needs a single index.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MeshVertexTable {
+    pub position_indices: Vec<u32>,
+    pub normal_indices: Vec<u32>,
+}
+
+impl MeshVertexTable {
+    pub fn len(&self) -> usize {
+        self.position_indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.position_indices.is_empty()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.position_indices.len() == self.normal_indices.len()
+    }
+
+    /// Returns `(position index, normal index)` of a table entry.
+    pub fn get(&self, index: u32) -> Option<(u32, u32)> {
+        let index = index as usize;
+        Some((
+            *self.position_indices.get(index)?,
+            *self.normal_indices.get(index)?,
+        ))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.position_indices.shrink_to_fit();
+        self.normal_indices.shrink_to_fit();
+    }
+}
+
+#[derive(Default)]
+struct MeshVertexTableBuilder {
+    table: MeshVertexTable,
+    lookup: HashMap<(u32, u32), u32>,
+}
+
+impl MeshVertexTableBuilder {
+    fn add(&mut self, position: u32, normal: u32) -> u32 {
+        *self.lookup.entry((position, normal)).or_insert_with(|| {
+            let index = self.table.position_indices.len() as u32;
+            self.table.position_indices.push(position);
+            self.table.normal_indices.push(normal);
+            index
+        })
+    }
+
+    fn build(mut self) -> MeshVertexTable {
+        self.table.shrink_to_fit();
+        self.table
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MeshBuffer {
-    pub vertex_indices: Vec<u32>,
-    pub normal_indices: Vec<u32>,
+    /// Indices into `PartBufferBundle::mesh_vertices`, three per triangle.
+    pub indices: Vec<u32>,
 }
 
 impl MeshBuffer {
     pub fn len(&self) -> usize {
-        self.vertex_indices.len()
+        self.indices.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.vertex_indices.is_empty()
+        self.indices.is_empty()
     }
 
-    pub fn is_valid(&self) -> bool {
-        self.vertex_indices.len() == self.normal_indices.len()
+    pub fn add_indices(&mut self, indices: Vec<u32>) {
+        self.indices.extend(indices);
     }
 
-    pub fn add(
-        &mut self,
-        vertex_buffer: &mut VertexBufferBuilder,
-        vertex: Vector3,
-        normal: Vector3,
-    ) {
-        self.vertex_indices.push(vertex_buffer.add(vertex));
-        self.normal_indices.push(vertex_buffer.add(normal));
-    }
-
-    pub fn add_indices(&mut self, vertex_indices: Vec<u32>, normal_indices: Vec<u32>) {
-        self.vertex_indices.extend(vertex_indices);
-        self.normal_indices.extend(normal_indices);
+    fn shrink_to_fit(&mut self) {
+        self.indices.shrink_to_fit();
     }
 }
 
@@ -145,26 +200,64 @@ pub fn encode_edge_color(color: &ColorReference, top: &ColorReference) -> u32 {
     }
 }
 
+/// Run-length encoded per-line colors as `(encoded color, line count)` pairs.
+///
+/// Lines coming from the same subfile share a color, so runs are long.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorRuns(pub Vec<(u32, u32)>);
+
+impl ColorRuns {
+    pub fn push(&mut self, color: u32) {
+        match self.0.last_mut() {
+            Some((c, n)) if *c == color => *n += 1,
+            _ => self.0.push((color, 1)),
+        }
+    }
+
+    /// Number of lines covered by all runs.
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|(_, n)| *n as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterates over one color per line.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0
+            .iter()
+            .flat_map(|&(c, n)| std::iter::repeat_n(c, n as usize))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EdgeBuffer {
+    /// Two vertex indices per line.
     pub vertex_indices: Vec<u32>,
-    pub colors: Vec<u32>,
+    /// One color per line, encoded with `encode_edge_color`.
+    pub colors: ColorRuns,
 }
 
 impl EdgeBuffer {
     pub fn add(
         &mut self,
         vertex_buffer: &mut VertexBufferBuilder,
-        vec: Vector3,
+        a: Vector3,
+        b: Vector3,
         color: &ColorReference,
         top: &ColorReference,
     ) {
-        self.vertex_indices.push(vertex_buffer.add(vec));
-
-        let code = encode_edge_color(color, top);
-        self.colors.push(code);
+        self.vertex_indices.push(vertex_buffer.add(a));
+        self.vertex_indices.push(vertex_buffer.add(b));
+        self.colors.push(encode_edge_color(color, top));
     }
 
+    /// Number of vertices (two per line).
     pub fn len(&self) -> usize {
         self.vertex_indices.len()
     }
@@ -174,17 +267,40 @@ impl EdgeBuffer {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.vertex_indices.len() == self.colors.len()
+        self.vertex_indices.len() == self.colors.len() * 2
+    }
+
+    /// Iterates over `([vertex index; 2], color)` per line.
+    pub fn lines(&self) -> impl Iterator<Item = ([u32; 2], u32)> + '_ {
+        self.vertex_indices
+            .chunks_exact(2)
+            .zip(self.colors.iter())
+            .map(|(v, c)| ([v[0], v[1]], c))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.vertex_indices.shrink_to_fit();
+        self.colors.shrink_to_fit();
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OptionalEdgeBuffer {
+    /// Two vertex indices per line.
     pub vertex_indices: Vec<u32>,
+    /// One per line.
     pub control_1_indices: Vec<u32>,
+    /// One per line.
     pub control_2_indices: Vec<u32>,
-    pub direction_indices: Vec<u32>,
-    pub colors: Vec<u32>,
+    /// One color per line, encoded with `encode_edge_color`.
+    pub colors: ColorRuns,
+}
+
+pub struct OptionalEdgeLine {
+    pub vertices: [u32; 2],
+    pub control_1: u32,
+    pub control_2: u32,
+    pub color: u32,
 }
 
 impl OptionalEdgeBuffer {
@@ -199,22 +315,14 @@ impl OptionalEdgeBuffer {
         color: &ColorReference,
         top: &ColorReference,
     ) {
-        let d = v2 - v1;
-
         self.vertex_indices.push(vertex_buffer.add(v1));
         self.vertex_indices.push(vertex_buffer.add(v2));
         self.control_1_indices.push(vertex_buffer.add(c1));
-        self.control_1_indices.push(vertex_buffer.add(c1));
         self.control_2_indices.push(vertex_buffer.add(c2));
-        self.control_2_indices.push(vertex_buffer.add(c2));
-        self.direction_indices.push(vertex_buffer.add(d));
-        self.direction_indices.push(vertex_buffer.add(d));
-
-        let code = encode_edge_color(color, top);
-        self.colors.push(code);
-        self.colors.push(code);
+        self.colors.push(encode_edge_color(color, top));
     }
 
+    /// Number of vertices (two per line).
     pub fn len(&self) -> usize {
         self.vertex_indices.len()
     }
@@ -224,16 +332,38 @@ impl OptionalEdgeBuffer {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.vertex_indices.len() == self.control_1_indices.len()
-            && self.vertex_indices.len() == self.control_2_indices.len()
-            && self.vertex_indices.len() == self.direction_indices.len()
-            && self.vertex_indices.len() == self.colors.len()
+        let lines = self.control_1_indices.len();
+        self.vertex_indices.len() == lines * 2
+            && self.control_2_indices.len() == lines
+            && self.colors.len() == lines
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = OptionalEdgeLine> + '_ {
+        self.vertex_indices
+            .chunks_exact(2)
+            .zip(self.control_1_indices.iter())
+            .zip(self.control_2_indices.iter())
+            .zip(self.colors.iter())
+            .map(|(((v, c1), c2), color)| OptionalEdgeLine {
+                vertices: [v[0], v[1]],
+                control_1: *c1,
+                control_2: *c2,
+                color,
+            })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.vertex_indices.shrink_to_fit();
+        self.control_1_indices.shrink_to_fit();
+        self.control_2_indices.shrink_to_fit();
+        self.colors.shrink_to_fit();
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PartBufferBundle {
     pub vertex_buffer: VertexBuffer,
+    pub mesh_vertices: MeshVertexTable,
     pub uncolored_mesh: MeshBuffer,
     pub uncolored_without_bfc_mesh: MeshBuffer,
     pub colored_meshes: HashMap<MeshGroupKey, MeshBuffer>,
@@ -244,6 +374,7 @@ pub struct PartBufferBundle {
 #[derive(Default)]
 pub struct PartBufferBundleBuilder {
     pub vertex_buffer_builder: VertexBufferBuilder,
+    mesh_vertices: MeshVertexTableBuilder,
     uncolored_mesh: MeshBuffer,
     uncolored_without_bfc_mesh: MeshBuffer,
     colored_meshes: HashMap<MeshGroupKey, MeshBuffer>,
@@ -252,6 +383,13 @@ pub struct PartBufferBundleBuilder {
 }
 
 impl PartBufferBundleBuilder {
+    /// Adds a mesh vertex and returns its index in the mesh vertex table.
+    pub fn add_mesh_vertex(&mut self, position: Vector3, normal: Vector3) -> u32 {
+        let position = self.vertex_buffer_builder.add(position);
+        let normal = self.vertex_buffer_builder.add(normal);
+        self.mesh_vertices.add(position, normal)
+    }
+
     fn query_mesh<'a>(&'a mut self, group: &MeshGroupKey) -> Option<&'a mut MeshBuffer> {
         match (&group.color_ref, group.bfc) {
             (ColorReference::Current | ColorReference::Complement, true) => {
@@ -267,9 +405,20 @@ impl PartBufferBundleBuilder {
         }
     }
 
-    pub fn build(self) -> PartBufferBundle {
+    pub fn build(mut self) -> PartBufferBundle {
+        // Drop Vec growth slack: baked parts can be long-lived (e.g. embedded parts in a model).
+        self.uncolored_mesh.shrink_to_fit();
+        self.uncolored_without_bfc_mesh.shrink_to_fit();
+        for mesh in self.colored_meshes.values_mut() {
+            mesh.shrink_to_fit();
+        }
+        self.colored_meshes.shrink_to_fit();
+        self.edges.shrink_to_fit();
+        self.optional_edges.shrink_to_fit();
+
         PartBufferBundle {
             vertex_buffer: self.vertex_buffer_builder.build(),
+            mesh_vertices: self.mesh_vertices.build(),
             uncolored_mesh: self.uncolored_mesh,
             uncolored_without_bfc_mesh: self.uncolored_without_bfc_mesh,
             colored_meshes: self.colored_meshes,
@@ -576,8 +725,7 @@ impl MeshBuilder {
         let mut bounding_box_max = None;
 
         for (group_key, faces) in self.faces.iter() {
-            let mut vertex_indices = vec![];
-            let mut normal_indices = vec![];
+            let mut indices = vec![];
 
             for face in faces.iter() {
                 for vertex in face.borrow().vertices.triangles(false) {
@@ -614,13 +762,12 @@ impl MeshBuilder {
                         }
                     }
 
-                    vertex_indices.push(builder.vertex_buffer_builder.add(vertex.position));
-                    normal_indices.push(builder.vertex_buffer_builder.add(vertex.normal));
+                    indices.push(builder.add_mesh_vertex(vertex.position, vertex.normal));
                 }
             }
 
             if let Some(mesh_buffer) = builder.query_mesh(group_key) {
-                mesh_buffer.add_indices(vertex_indices, normal_indices);
+                mesh_buffer.add_indices(indices);
             } else {
                 println!("Skipping unknown color group_key {:?}", group_key);
             }
@@ -713,11 +860,6 @@ impl<'a> PartBaker<'a> {
                     self.builder.edges.add(
                         &mut self.builder.vertex_buffer_builder,
                         (matrix * cmd.a).truncate(),
-                        &cmd.color,
-                        top,
-                    );
-                    self.builder.edges.add(
-                        &mut self.builder.vertex_buffer_builder,
                         (matrix * cmd.b).truncate(),
                         &cmd.color,
                         top,
@@ -1036,5 +1178,187 @@ mod tests {
             encode_edge_color(&ColorReference::Unknown(9999), &color(4)),
             0
         );
+    }
+
+    #[test]
+    fn color_runs() {
+        let mut runs = ColorRuns::default();
+        assert!(runs.is_empty());
+        for c in [1, 1, 1, 4, 4, 1] {
+            runs.push(c);
+        }
+        assert_eq!(runs.0, vec![(1, 3), (4, 2), (1, 1)]);
+        assert_eq!(runs.len(), 6);
+        assert_eq!(runs.iter().collect::<Vec<_>>(), vec![1, 1, 1, 4, 4, 1]);
+    }
+
+    fn v(x: f32) -> Vector3 {
+        Vector3::new(x, 0.0, 0.0)
+    }
+
+    #[test]
+    fn edge_lines() {
+        let mut vb = VertexBufferBuilder::default();
+        let mut edges = EdgeBuffer::default();
+        edges.add(&mut vb, v(0.0), v(1.0), &color(4), &ColorReference::Current);
+        edges.add(&mut vb, v(1.0), v(2.0), &color(4), &ColorReference::Current);
+        edges.add(
+            &mut vb,
+            v(2.0),
+            v(0.0),
+            &ColorReference::Complement,
+            &ColorReference::Current,
+        );
+        assert!(edges.is_valid());
+        assert_eq!(edges.len(), 6);
+        assert_eq!(edges.colors.0.len(), 2);
+        assert_eq!(
+            edges.lines().collect::<Vec<_>>(),
+            vec![([0, 1], 4), ([1, 2], 4), ([2, 0], EDGE_COLOR_COMPLEMENT)]
+        );
+    }
+
+    #[test]
+    fn optional_edge_lines() {
+        let mut vb = VertexBufferBuilder::default();
+        let mut edges = OptionalEdgeBuffer::default();
+        edges.add(
+            &mut vb,
+            v(0.0),
+            v(1.0),
+            v(2.0),
+            v(3.0),
+            &ColorReference::Current,
+            &ColorReference::Current,
+        );
+        assert!(edges.is_valid());
+        assert_eq!(edges.len(), 2);
+        let lines = edges.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].vertices, [0, 1]);
+        assert_eq!((lines[0].control_1, lines[0].control_2), (2, 3));
+        assert_eq!(lines[0].color, EDGE_COLOR_CURRENT);
+        // The direction is no longer stored in the vertex buffer.
+        assert_eq!(vb.build().0.len(), 4 * 3);
+
+        edges.control_2_indices.pop();
+        assert!(!edges.is_valid());
+    }
+
+    fn sample_part() -> Part {
+        let mut builder = PartBufferBundleBuilder::default();
+        builder.edges.add(
+            &mut builder.vertex_buffer_builder,
+            v(0.0),
+            v(1.0),
+            &color(4),
+            &ColorReference::Current,
+        );
+        builder.optional_edges.add(
+            &mut builder.vertex_buffer_builder,
+            v(0.0),
+            v(1.0),
+            v(2.0),
+            v(3.0),
+            &ColorReference::Current,
+            &ColorReference::Current,
+        );
+        let up = Vector3::new(0.0, 1.0, 0.0);
+        let indices = vec![
+            builder.add_mesh_vertex(v(5.0), up),
+            builder.add_mesh_vertex(v(6.0), up),
+            builder.add_mesh_vertex(v(7.0), up),
+        ];
+        builder.uncolored_mesh.add_indices(indices);
+        Part::new(
+            PartMetadata {
+                name: "test.dat".into(),
+                description: "Test".into(),
+                author: "".into(),
+                extras: HashMap::new(),
+            },
+            builder.build(),
+            BoundingBox3::nil(),
+            Vector3::new(0.0, 0.0, 0.0),
+        )
+    }
+
+    #[test]
+    fn part_format_round_trip() {
+        let part = sample_part();
+        let mut bytes = vec![];
+        write_part(&part, &mut bytes).unwrap();
+        assert_eq!(&bytes[..4], b"LDPT");
+
+        let read = read_part(&bytes[..]).unwrap();
+        assert_eq!(read.metadata.name, "test.dat");
+        assert_eq!(read.geometry.vertex_buffer.0, part.geometry.vertex_buffer.0);
+        assert_eq!(read.geometry.edges.colors, part.geometry.edges.colors);
+        assert_eq!(
+            read.geometry.edges.vertex_indices,
+            part.geometry.edges.vertex_indices
+        );
+        assert_eq!(
+            read.geometry.optional_edges.control_2_indices,
+            part.geometry.optional_edges.control_2_indices
+        );
+        assert_eq!(
+            read.geometry.uncolored_mesh.indices,
+            part.geometry.uncolored_mesh.indices
+        );
+        assert_eq!(
+            read.geometry.mesh_vertices.normal_indices,
+            part.geometry.mesh_vertices.normal_indices
+        );
+    }
+
+    #[test]
+    fn part_format_rejects_bad_header() {
+        let mut bytes = vec![];
+        write_part(&sample_part(), &mut bytes).unwrap();
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            read_part(&bad_magic[..]),
+            Err(PartFormatError::InvalidMagic)
+        ));
+
+        let mut old_version = bytes.clone();
+        old_version[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(
+            read_part(&old_version[..]),
+            Err(PartFormatError::UnsupportedVersion(3))
+        ));
+
+        assert!(matches!(
+            read_part(&bytes[..bytes.len() - 1]),
+            Err(PartFormatError::Encoding(_))
+        ));
+    }
+
+    #[test]
+    fn mesh_vertex_table() {
+        let mut builder = PartBufferBundleBuilder::default();
+        let up = Vector3::new(0.0, 1.0, 0.0);
+        let side = Vector3::new(1.0, 0.0, 0.0);
+        let a = builder.add_mesh_vertex(v(0.0), up);
+        let b = builder.add_mesh_vertex(v(1.0), up);
+        // Same position and normal: shared entry.
+        assert_eq!(builder.add_mesh_vertex(v(0.0), up), a);
+        // Same position, different normal (hard edge): separate entry.
+        let c = builder.add_mesh_vertex(v(0.0), side);
+        assert_ne!(c, a);
+        builder.uncolored_mesh.add_indices(vec![a, b, c]);
+
+        let bundle = builder.build();
+        let table = &bundle.mesh_vertices;
+        assert!(table.is_valid());
+        assert_eq!(table.len(), 3);
+        let (pa, na) = table.get(a).unwrap();
+        let (pc, nc) = table.get(c).unwrap();
+        assert_eq!(pa, pc);
+        assert_ne!(na, nc);
+        assert_eq!(table.get(3), None);
     }
 }

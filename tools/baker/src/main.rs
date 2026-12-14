@@ -4,20 +4,19 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use bincode::serialize;
 use clap::{App, Arg};
-use futures::{future::join_all, StreamExt};
+use futures::{StreamExt, future::join_all};
 use itertools::Itertools;
 use ldraw::{
     color::ColorCatalog,
-    library::{resolve_dependencies_multipart, CacheCollectionStrategy, LibraryLoader, PartCache},
+    library::{CacheCollectionStrategy, LibraryLoader, PartCache, resolve_dependencies_multipart},
     parser::{parse_color_definitions, parse_multipart_document},
     resolvers::local::LocalLoader,
 };
-use ldraw_ir::part::bake_part_from_multipart_document;
+use ldraw_ir::part::{PartFormatError, bake_part_from_multipart_document, write_part_async};
 use tokio::{
     fs::{self, File},
-    io::{AsyncWriteExt, BufReader, BufWriter},
+    io::{BufReader, BufWriter},
     task::spawn_blocking,
 };
 use tokio_stream::wrappers::ReadDirStream;
@@ -213,21 +212,14 @@ async fn bake<L: LibraryLoader>(
         }
     };
 
-    match serialize(&part) {
-        Ok(serialized) => match File::create(&outpath).await {
-            Ok(file) => {
-                let mut writer = BufWriter::new(file);
-                writer.write_all(&serialized).await.unwrap();
-                writer.shutdown().await.unwrap();
-            }
-            Err(err) => {
-                println!("Could not create {}: {}", outpath.to_str().unwrap(), err);
-            }
-        },
-        Err(err) => {
-            println!("Could not bake part {}: {}", path.to_str().unwrap(), err);
-        }
-    };
+    let result: Result<(), PartFormatError> = async {
+        let file = File::create(&outpath).await?;
+        write_part_async(&part, BufWriter::new(file)).await
+    }
+    .await;
+    if let Err(err) = result {
+        println!("Could not write {}: {}", outpath.to_string_lossy(), err);
+    }
 
     cache
         .write()
