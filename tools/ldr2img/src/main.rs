@@ -14,7 +14,11 @@ use ldraw::{
 };
 use ldraw_ir::{model::Model, part::bake_part_from_multipart_document};
 use ldraw_olr::{context::Context, ops::Ops};
-use ldraw_renderer::part::{Part, PartQuerier};
+use ldraw_renderer::{
+    part::{Part, PartQuerier},
+    pipeline::RenderingMode,
+    postprocess::{Bloom, BloomSettings},
+};
 use tokio::{fs::File, io::BufReader};
 
 #[tokio::main]
@@ -51,7 +55,18 @@ async fn main() {
         .arg(
             Arg::with_name("without-multisample")
                 .short("m")
-                .help("Number of samples"),
+                .help("Disable multisample anti-aliasing (4x, or 2x with --low-spec)"),
+        )
+        .arg(
+            Arg::with_name("bloom")
+                .long("bloom")
+                .conflicts_with("low-spec")
+                .help("Add a glow around bright areas (luminant parts, highlights)"),
+        )
+        .arg(
+            Arg::with_name("low-spec")
+                .long("low-spec")
+                .help("Use the low-spec rendering pipeline (Phong shading, no post-processing)"),
         )
         .get_matches();
 
@@ -67,13 +82,30 @@ async fn main() {
     let ldraw_path = PathBuf::from(&ldrawdir);
 
     let size = matches.value_of("size").unwrap().parse::<u32>().unwrap();
+    let mode = if matches.is_present("low-spec") {
+        RenderingMode::LowSpec
+    } else {
+        RenderingMode::Standard
+    };
     let sample_count = if matches.is_present("without-multisample") {
         1
     } else {
-        4
+        mode.preferred_sample_count()
     };
-
-    let mut context = Context::new(size, size, sample_count).await.unwrap();
+    let mut context = Context::new_with_mode(size, size, sample_count, mode)
+        .await
+        .unwrap();
+    if matches.is_present("bloom") {
+        let device = context.device.clone();
+        if let Some(post_processor) = context.post_processor_mut() {
+            let bloom = Bloom::new(
+                &device,
+                post_processor.intermediate_format(),
+                BloomSettings::default(),
+            );
+            post_processor.push_effect(Box::new(bloom));
+        }
+    }
 
     let colors = parse_color_definitions(&mut BufReader::new(
         File::open(ldraw_path.join("LDConfig.ldr")).await.unwrap(),

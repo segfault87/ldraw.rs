@@ -17,6 +17,9 @@ pub async fn request_device(
 
     let mut error = None;
 
+    let required_features =
+        adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+
     for texture_size in texture_sizes {
         let required_limits = wgpu::Limits {
             max_texture_dimension_2d: texture_size,
@@ -26,7 +29,7 @@ pub async fn request_device(
         match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label,
-                required_features: wgpu::Features::default(),
+                required_features,
                 required_limits,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,

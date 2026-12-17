@@ -1,5 +1,4 @@
 mod error;
-mod texture;
 
 use std::{
     cell::RefCell,
@@ -28,6 +27,10 @@ use ldraw_renderer::{
     display_list::{DisplayList, DisplayListOps},
     part::{Part, PartQuerier},
     pipeline::RenderingPipelineManager,
+    postprocess::{
+        select_sample_count, select_scene_format, Bloom, BloomSettings, DisplayRange,
+        PostProcessor, SceneTarget, SceneTargetDescriptor, ToneMappingSettings,
+    },
     projection::{PerspectiveCamera, Projection, ProjectionModifier, ProjectionMutator},
     util::calculate_model_bounding_box,
     Entity,
@@ -38,8 +41,6 @@ use winit::{
     keyboard::{Key, NamedKey},
     window::Window,
 };
-
-use self::texture::Texture;
 
 pub struct OrbitController {
     last_pos: Option<Point2>,
@@ -398,6 +399,190 @@ impl AnimatedModel {
     }
 }
 
+pub use ldraw_renderer::pipeline::RenderingMode;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrSettings {
+    // BT.2408 reference white: 203
+    pub paper_white_nits: f32,
+    pub peak_nits: f32,
+}
+
+impl Default for HdrSettings {
+    fn default() -> Self {
+        Self {
+            paper_white_nits: 203.0,
+            peak_nits: 1000.0,
+        }
+    }
+}
+
+impl HdrSettings {
+    const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+    fn display_range(self) -> DisplayRange {
+        let reference_nits = if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android"
+        )) {
+            self.paper_white_nits
+        } else {
+            80.0
+        };
+        DisplayRange::hdr_from_nits(self.paper_white_nits, self.peak_nits, reference_nits)
+    }
+}
+
+pub struct ModelLoader<L: LibraryLoader> {
+    loader: Rc<L>,
+    colors: Rc<ColorCatalog>,
+    device: wgpu::Device,
+}
+
+pub struct LoadedDocument {
+    model: model::Model<PartAlias>,
+    parts: HashMap<PartAlias, Part>,
+}
+
+impl<L: LibraryLoader> ModelLoader<L> {
+    pub async fn load<F: Fn(PartAlias, Result<(), ResolutionError>)>(
+        &self,
+        cache: Arc<RwLock<PartCache>>,
+        document: &MultipartDocument,
+        on_update: &F,
+    ) -> Result<LoadedDocument, ResolutionError> {
+        let resolution_result = resolve_dependencies_multipart(
+            document,
+            Arc::clone(&cache),
+            &self.colors,
+            &*self.loader,
+            on_update,
+        )
+        .await;
+
+        let model = model::Model::from_ldraw_multipart_document(
+            document,
+            &self.colors,
+            Some((&*self.loader, cache)),
+        )
+        .await;
+
+        let parts = document
+            .list_dependencies()
+            .into_iter()
+            .filter_map(|alias| {
+                resolution_result.query(&alias, true).map(|(part, local)| {
+                    (
+                        alias.clone(),
+                        Part::new(
+                            &bake_part_from_multipart_document(part, &resolution_result, local),
+                            &self.device,
+                            &self.colors,
+                        ),
+                    )
+                })
+            })
+            .collect();
+
+        Ok(LoadedDocument { model, parts })
+    }
+}
+
+struct Rendering {
+    mode: RenderingMode,
+    scene: SceneTarget,
+    // None in RenderingMode::LowSpec
+    post_processor: Option<PostProcessor>,
+    pipelines: RenderingPipelineManager,
+}
+
+impl Rendering {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        render_format: wgpu::TextureFormat,
+        display_range: DisplayRange,
+        size: winit::dpi::PhysicalSize<u32>,
+        supports_antialiasing: bool,
+        bloom_enabled: bool,
+        mode: RenderingMode,
+    ) -> Self {
+        let low_spec = mode == RenderingMode::LowSpec;
+        let preferred_samples = if supports_antialiasing {
+            mode.preferred_sample_count()
+        } else {
+            1
+        };
+        let scene_format = if low_spec {
+            render_format
+        } else {
+            select_scene_format(adapter, preferred_samples)
+        };
+        // Low-spec mode uses 2x MSAA. Fall back to no MSAA when 2x is not supported.
+        let sample_count = select_sample_count(
+            adapter,
+            device,
+            &[scene_format, SceneTargetDescriptor::DEFAULT_DEPTH_FORMAT],
+            preferred_samples,
+        );
+        let mut scene = SceneTarget::new(
+            device,
+            &SceneTargetDescriptor {
+                label: Some("Scene"),
+                width: size.width,
+                height: size.height,
+                format: scene_format,
+                sample_count,
+                depth_format: Some(SceneTargetDescriptor::DEFAULT_DEPTH_FORMAT),
+                external_output: low_spec,
+            },
+        );
+        let post_processor = if low_spec {
+            scene.set_clear_color(wgpu::Color::WHITE);
+            None
+        } else {
+            let mut post_processor = PostProcessor::new(device, scene_format, render_format);
+            let mut bloom = Bloom::new(device, scene_format, BloomSettings::default());
+            bloom.set_enabled(bloom_enabled);
+            post_processor.push_effect(Box::new(bloom));
+            post_processor.set_tone_mapping(ToneMappingSettings {
+                display_range,
+                ..*post_processor.tone_mapping()
+            });
+            Some(post_processor)
+        };
+        let pipelines = RenderingPipelineManager::new(device, scene_format, sample_count, mode);
+
+        Rendering {
+            mode,
+            scene,
+            post_processor,
+            pipelines,
+        }
+    }
+}
+
+fn surface_formats(
+    sdr_surface_format: wgpu::TextureFormat,
+    hdr: Option<HdrSettings>,
+    mode: RenderingMode,
+) -> (wgpu::TextureFormat, wgpu::TextureFormat, DisplayRange) {
+    match hdr {
+        Some(hdr) if mode == RenderingMode::Standard => (
+            HdrSettings::SURFACE_FORMAT,
+            HdrSettings::SURFACE_FORMAT,
+            hdr.display_range(),
+        ),
+        _ => (
+            sdr_surface_format,
+            sdr_surface_format.add_srgb_suffix(),
+            DisplayRange::Sdr,
+        ),
+    }
+}
+
 pub struct App<L: LibraryLoader> {
     window: Arc<Window>,
 
@@ -409,12 +594,14 @@ pub struct App<L: LibraryLoader> {
     pub adapter_info: wgpu::AdapterInfo,
 
     max_texture_size: u32,
-    framebuffer_texture: Option<Texture>,
-    depth_texture: Texture,
-    sample_count: u32,
+    adapter: wgpu::Adapter,
+    sdr_surface_format: wgpu::TextureFormat,
+    hdr: Option<HdrSettings>,
+    supports_antialiasing: bool,
+    bloom_enabled: bool,
+    rendering: Rendering,
 
     projection: Entity<Projection>,
-    pipelines: RenderingPipelineManager,
 
     loader: Rc<L>,
     colors: Rc<ColorCatalog>,
@@ -439,6 +626,8 @@ impl<L: LibraryLoader> App<L> {
         loader: Rc<L>,
         colors: Rc<ColorCatalog>,
         supports_antialiasing: bool,
+        mode: RenderingMode,
+        hdr: Option<HdrSettings>,
     ) -> Result<Self, error::AppCreationError> {
         let window_size = window.inner_size();
 
@@ -453,8 +642,6 @@ impl<L: LibraryLoader> App<L> {
             memory_budget_thresholds: Default::default(),
             display: None,
         });
-
-        let sample_count = if supports_antialiasing { 4 } else { 1 };
 
         let surface = instance.create_surface(Arc::clone(&window))?;
 
@@ -473,12 +660,15 @@ impl<L: LibraryLoader> App<L> {
         };
 
         let surface_caps = surface.get_capabilities(&adapter);
-        let surface_format = surface_caps
+        let sdr_surface_format = surface_caps
             .formats
             .iter()
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
+        let hdr = hdr.filter(|_| surface_caps.formats.contains(&HdrSettings::SURFACE_FORMAT));
+        let (surface_format, render_format, display_range) =
+            surface_formats(sdr_surface_format, hdr, mode);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -487,23 +677,22 @@ impl<L: LibraryLoader> App<L> {
             height: size.height,
             present_mode: surface_caps.present_modes[0],
             alpha_mode: surface_caps.alpha_modes[0],
-            view_formats: vec![surface_format],
+            view_formats: vec![render_format],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        let framebuffer_texture = if sample_count > 1 {
-            Some(Texture::create_framebuffer(
-                &device,
-                &config,
-                sample_count,
-                Some("Multisample framebuffer"),
-            ))
-        } else {
-            None
-        };
-        let depth_texture =
-            Texture::create_depth_texture(&device, &config, sample_count, Some("Depth texture"));
+        let bloom_enabled = true;
+        let rendering = Rendering::new(
+            &adapter,
+            &device,
+            render_format,
+            display_range,
+            size,
+            supports_antialiasing,
+            bloom_enabled,
+            mode,
+        );
 
         let mut projection: Entity<Projection> = Projection::new().into();
         let orbit_controller = RefCell::new(OrbitController::default());
@@ -515,8 +704,6 @@ impl<L: LibraryLoader> App<L> {
                 .into_iter(),
         );
 
-        let pipelines = RenderingPipelineManager::new(&device, &queue, config.format, sample_count);
-
         Ok(App {
             window,
             surface,
@@ -527,12 +714,14 @@ impl<L: LibraryLoader> App<L> {
             adapter_info,
 
             max_texture_size,
-            framebuffer_texture,
-            depth_texture,
-            sample_count,
+            adapter,
+            sdr_surface_format,
+            hdr,
+            supports_antialiasing,
+            bloom_enabled,
+            rendering,
 
             projection,
-            pipelines,
 
             loader,
             colors,
@@ -559,46 +748,22 @@ impl<L: LibraryLoader> App<L> {
         document: &MultipartDocument,
         on_update: &F,
     ) -> Result<(), ResolutionError> {
-        let resolution_result = resolve_dependencies_multipart(
-            document,
-            Arc::clone(&cache),
-            &self.colors,
-            &*self.loader,
-            on_update,
-        )
-        .await;
+        let loaded = self.model_loader().load(cache, document, on_update).await?;
+        self.apply_document(loaded);
+        Ok(())
+    }
 
-        let model = model::Model::from_ldraw_multipart_document(
-            document,
-            &self.colors,
-            Some((&*self.loader, cache)),
-        )
-        .await;
+    pub fn model_loader(&self) -> ModelLoader<L> {
+        ModelLoader {
+            loader: Rc::clone(&self.loader),
+            colors: Rc::clone(&self.colors),
+            device: self.device.clone(),
+        }
+    }
 
-        self.parts
-            .borrow_mut()
-            .0
-            .extend(
-                document
-                    .list_dependencies()
-                    .into_iter()
-                    .filter_map(|alias| {
-                        resolution_result.query(&alias, true).map(|(part, local)| {
-                            (
-                                alias.clone(),
-                                Part::new(
-                                    &bake_part_from_multipart_document(
-                                        part,
-                                        &resolution_result,
-                                        local,
-                                    ),
-                                    &self.device,
-                                    &self.colors,
-                                ),
-                            )
-                        })
-                    }),
-            );
+    pub fn apply_document(&mut self, loaded: LoadedDocument) {
+        let LoadedDocument { model, parts } = loaded;
+        self.parts.borrow_mut().0.extend(parts);
 
         let bounding_box = calculate_model_bounding_box(&model, None, &*self.parts.borrow());
         let center = bounding_box.center();
@@ -613,8 +778,6 @@ impl<L: LibraryLoader> App<L> {
             + bounding_box.len_z() * bounding_box.len_z())
         .sqrt()
             * 2.0;
-
-        Ok(())
     }
 
     pub fn advance(&mut self, time: f32) {
@@ -651,22 +814,9 @@ impl<L: LibraryLoader> App<L> {
                     .into_iter(),
             );
 
-            self.framebuffer_texture = if self.sample_count > 1 {
-                Some(Texture::create_framebuffer(
-                    &self.device,
-                    &self.config,
-                    self.sample_count,
-                    Some("Multisample framebuffer"),
-                ))
-            } else {
-                None
-            };
-            self.depth_texture = Texture::create_depth_texture(
-                &self.device,
-                &self.config,
-                self.sample_count,
-                Some("Depth texture"),
-            );
+            self.rendering
+                .scene
+                .resize(&self.device, new_size.width, new_size.height);
         }
     }
 
@@ -690,16 +840,10 @@ impl<L: LibraryLoader> App<L> {
                 return Err(SurfaceError::Other)
             }
         };
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let (target_view, resolve_target) = if let Some(texture) = self.framebuffer_texture.as_ref()
-        {
-            (&texture.view, Some(&view))
-        } else {
-            (&view, None)
-        };
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.view_formats[0]),
+            ..Default::default()
+        });
 
         let mut encoder = self
             .device
@@ -708,42 +852,27 @@ impl<L: LibraryLoader> App<L> {
             });
 
         {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Main render pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_texture.view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
+            let rendering = &mut self.rendering;
+            let mut pass = match rendering.post_processor {
+                Some(_) => rendering.scene.begin_pass(&mut encoder),
+                None => rendering.scene.begin_pass_into(&mut encoder, &view),
+            };
 
-            self.pipelines.render::<_, _>(
+            rendering.pipelines.render::<_, _>(
                 &mut pass,
                 self.projection.get(),
                 &*part_querier,
                 &self.animated_model.display_list,
+            );
+        }
+
+        if let Some(post_processor) = &mut self.rendering.post_processor {
+            post_processor.apply(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                self.rendering.scene.view(),
+                &view,
             );
         }
 
@@ -788,16 +917,70 @@ impl<L: LibraryLoader> App<L> {
         self.animated_model.state
     }
 
+    pub fn toggle_bloom(&mut self) {
+        self.bloom_enabled = !self.bloom_enabled;
+        if let Some(bloom) = self
+            .rendering
+            .post_processor
+            .as_mut()
+            .and_then(|p| p.effect_mut::<Bloom>())
+        {
+            bloom.set_enabled(self.bloom_enabled);
+        }
+    }
+
+    pub fn mode(&self) -> RenderingMode {
+        self.rendering.mode
+    }
+
+    /// Whether the window is currently presented in HDR.
+    pub fn is_hdr(&self) -> bool {
+        self.hdr.is_some() && self.config.format == HdrSettings::SURFACE_FORMAT
+    }
+
+    pub fn set_mode(&mut self, mode: RenderingMode) {
+        if mode == self.rendering.mode {
+            return;
+        }
+        let (surface_format, render_format, display_range) =
+            surface_formats(self.sdr_surface_format, self.hdr, mode);
+        if surface_format != self.config.format {
+            self.config.format = surface_format;
+            self.config.view_formats = vec![render_format];
+            self.surface.configure(&self.device, &self.config);
+        }
+        self.rendering = Rendering::new(
+            &self.adapter,
+            &self.device,
+            render_format,
+            display_range,
+            winit::dpi::PhysicalSize::new(self.config.width, self.config.height),
+            self.supports_antialiasing,
+            self.bloom_enabled,
+            mode,
+        );
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.set_mode(match self.mode() {
+            RenderingMode::Standard => RenderingMode::LowSpec,
+            RenderingMode::LowSpec => RenderingMode::Standard,
+        });
+    }
+
     pub fn handle_window_event(&mut self, event: event::WindowEvent, current_time: f32) -> bool {
         match event {
             event::WindowEvent::Resized(size) => {
                 self.resize(size);
             }
             event::WindowEvent::KeyboardInput { event, .. } => {
-                if event.logical_key == Key::Named(NamedKey::Space)
-                    && event.state == event::ElementState::Pressed
-                {
-                    self.advance(current_time);
+                if event.state == event::ElementState::Pressed {
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::Space) => self.advance(current_time),
+                        Key::Character(c) if c.eq_ignore_ascii_case("b") => self.toggle_bloom(),
+                        Key::Character(c) if c.eq_ignore_ascii_case("l") => self.toggle_mode(),
+                        _ => {}
+                    }
                 }
             }
             event::WindowEvent::MouseInput { state, button, .. } => {

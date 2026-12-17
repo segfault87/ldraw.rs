@@ -7,6 +7,8 @@ use ldraw_ir::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::material::ShadingMaterial;
+
 fn create_index_buffer(
     device: &wgpu::Device,
     label: &str,
@@ -55,7 +57,6 @@ fn mesh_vertex_color(color: &ColorReference) -> [u8; 4] {
     }
 }
 
-/// Decodes an edge color encoded by `ldraw_ir::part::encode_edge_color` into a vertex color.
 fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [u8; 4] {
     match id {
         EDGE_COLOR_CURRENT => VERTEX_COLOR_CURRENT,
@@ -75,10 +76,11 @@ fn decode_edge_color(colors: &ColorCatalog, id: u32) -> [u8; 4] {
     }
 }
 
-/// Packs a unit vector into `Snorm16x4`.
-fn pack_normal(n: &[f32]) -> [i16; 4] {
+// Carries material information to the fourth component
+fn pack_normal(n: &[f32], material: ShadingMaterial) -> [i16; 4] {
     let q = |v: f32| (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-    [q(n[0]), q(n[1]), q(n[2]), 0]
+    let w = (material.finish.id() & 0x7) | (material.luminance as u32) << 3;
+    [q(n[0]), q(n[1]), q(n[2]), w as i16]
 }
 
 fn vec3(buffer: &part_ir::VertexBuffer, index: usize) -> [f32; 3] {
@@ -89,7 +91,6 @@ fn vec3(buffer: &part_ir::VertexBuffer, index: usize) -> [f32; 3] {
     ]
 }
 
-/// 24 bytes: position, normal (`Snorm16x4`, w unused), color (`Unorm8x4`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct MeshVertex {
@@ -106,7 +107,6 @@ impl MeshVertex {
     ];
 }
 
-/// 16 bytes: position, color (`Unorm8x4`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct EdgeVertex {
@@ -121,7 +121,6 @@ impl EdgeVertex {
     ];
 }
 
-/// 52 bytes: position, two control points, line direction, color (`Unorm8x4`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct OptionalEdgeVertex {
@@ -156,7 +155,7 @@ pub struct MeshBuffer {
     pub index_length: u32,
 }
 
-/// Key for deduplicating GPU mesh vertices: (mesh vertex table index, color code).
+// mesh vertex table index, color code
 type MeshVertexKey = (u32, u32);
 
 impl MeshBuffer {
@@ -181,6 +180,7 @@ impl MeshBuffer {
             end += buffer.len() as u32;
 
             let vertex_color = mesh_vertex_color(&color);
+            let material = ShadingMaterial::of_reference(&color);
             let color_code = color.code();
 
             for &table_idx in buffer.indices.iter() {
@@ -215,7 +215,7 @@ impl MeshBuffer {
                 index_table.insert(key, idx_val);
                 vertices.push(MeshVertex {
                     position: vec3(vertex_buffer, vertex_idx),
-                    normal: pack_normal(&vertex_buffer.0[normal_range]),
+                    normal: pack_normal(&vertex_buffer.0[normal_range], material),
                     color: vertex_color,
                 });
                 index.push(idx_val);
@@ -733,10 +733,25 @@ mod tests {
 
     #[test]
     fn normals() {
-        assert_eq!(pack_normal(&[1.0, -1.0, 0.0]), [32767, -32767, 0, 0]);
-        assert_eq!(pack_normal(&[2.0, 0.0, 0.0])[0], 32767);
+        use crate::material::Finish;
+
+        assert_eq!(
+            pack_normal(&[1.0, -1.0, 0.0], ShadingMaterial::default()),
+            [32767, -32767, 0, 0]
+        );
+        assert_eq!(
+            pack_normal(&[2.0, 0.0, 0.0], ShadingMaterial::default())[0],
+            32767
+        );
+        // w carries the material; the shader decodes round(w / 32767 * 32767).
+        assert_eq!(pack_normal(&[0.0, 0.0, 1.0], Finish::Metal.into())[3], 5);
+        let glow = ShadingMaterial {
+            finish: Finish::Metal,
+            luminance: 255,
+        };
+        assert_eq!(pack_normal(&[0.0, 0.0, 1.0], glow)[3], 5 | 255 << 3);
         let n = [0.267_261_24_f32, 0.534_522_5, 0.801_783_7];
-        let p = pack_normal(&n);
+        let p = pack_normal(&n, ShadingMaterial::default());
         for i in 0..3 {
             assert!((p[i] as f32 / 32767.0 - n[i]).abs() < 1.0 / 32767.0);
         }

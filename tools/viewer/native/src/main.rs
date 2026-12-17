@@ -15,13 +15,15 @@ use ldraw::{
     library::{DocumentLoader, LibraryLoader, PartCache},
     resolvers::local::LocalLoader,
 };
-use viewer_common::{App, SurfaceError};
+use viewer_common::{App, HdrSettings, RenderingMode, SurfaceError};
 use winit::{event, event_loop::EventLoop, window::WindowBuilder};
 
 async fn main_loop<L: LibraryLoader + 'static>(
     document: MultipartDocument,
     colors: ColorCatalog,
     dependency_loader: Rc<L>,
+    mode: RenderingMode,
+    hdr: Option<HdrSettings>,
 ) {
     let evloop = EventLoop::new().unwrap();
     let window = WindowBuilder::new()
@@ -31,12 +33,30 @@ async fn main_loop<L: LibraryLoader + 'static>(
 
     let main_window_id = window.id();
 
-    let mut app = match App::new(Arc::new(window), dependency_loader, Rc::new(colors), true).await {
+    let mut app = match App::new(
+        Arc::new(window),
+        dependency_loader,
+        Rc::new(colors),
+        true,
+        mode,
+        hdr,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             panic!("Could not initialize app: {e}");
         }
     };
+    if hdr.is_some() {
+        if app.is_hdr() {
+            println!("HDR output enabled.");
+        } else if mode == RenderingMode::Standard {
+            println!("HDR output is not supported by this surface; using SDR.");
+        } else {
+            println!("HDR output is only used by the standard pipeline; using SDR.");
+        }
+    }
     let cache = Arc::new(RwLock::new(PartCache::new()));
     app.set_document(cache, &document, &|alias, result| {
         match result {
@@ -117,6 +137,32 @@ async fn main() {
                 .help("Path or URL to LDraw directory"),
         )
         .arg(
+            Arg::with_name("low-spec")
+                .long("low-spec")
+                .help("Use the low-spec rendering pipeline"),
+        )
+        .arg(
+            Arg::with_name("hdr")
+                .long("hdr")
+                .help("Present in HDR (scRGB / EDR) when the display supports it"),
+        )
+        .arg(
+            Arg::with_name("hdr-paper-white")
+                .long("hdr-paper-white")
+                .takes_value(true)
+                .value_name("NITS")
+                .requires("hdr")
+                .help("HDR brightness of diffuse white [default: 203]"),
+        )
+        .arg(
+            Arg::with_name("hdr-peak")
+                .long("hdr-peak")
+                .takes_value(true)
+                .value_name("NITS")
+                .requires("hdr")
+                .help("HDR brightness highlights roll off towards [default: 1000]"),
+        )
+        .arg(
             Arg::with_name("file")
                 .takes_value(true)
                 .required(true)
@@ -136,8 +182,25 @@ async fn main() {
     };
 
     let path = String::from(matches.value_of("file").expect("Path is required"));
+    let mode = if matches.is_present("low-spec") {
+        RenderingMode::LowSpec
+    } else {
+        RenderingMode::Standard
+    };
 
-    // FIXME: There should be better ways than this
+    let hdr = matches.is_present("hdr").then(|| {
+        let defaults = HdrSettings::default();
+        let nits = |name: &str, default: f32| {
+            matches.value_of(name).map_or(default, |v| {
+                v.parse::<f32>()
+                    .unwrap_or_else(|_| panic!("--{name} must be a number"))
+            })
+        };
+        HdrSettings {
+            paper_white_nits: nits("hdr-paper-white", defaults.paper_white_nits),
+            peak_nits: nits("hdr-peak", defaults.peak_nits),
+        }
+    });
 
     let ldraw_path = PathBuf::from(&ldrawdir);
     let document_base_path = PathBuf::from(&path).parent().map(PathBuf::from);
@@ -148,5 +211,5 @@ async fn main() {
     let path_local = PathBuf::from(&path);
     let document = loader.load_document(&path_local, &colors).await.unwrap();
 
-    main_loop(document, colors, Rc::new(loader)).await;
+    main_loop(document, colors, Rc::new(loader), mode, hdr).await;
 }

@@ -21,11 +21,12 @@ use ldraw::{
 use reqwest::{Client, Url};
 use tokio::io::BufReader;
 use uuid::Uuid;
-use viewer_common::{App, State, SurfaceError};
+use viewer_common::{App, RenderingMode, State, SurfaceError};
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
-    HtmlButtonElement, HtmlCanvasElement, HtmlDivElement, HtmlSelectElement, HtmlTextAreaElement,
+    HtmlButtonElement, HtmlCanvasElement, HtmlDivElement, HtmlInputElement, HtmlSelectElement,
+    HtmlTextAreaElement,
 };
 use winit::{
     event, event_loop::EventLoop, platform::web::WindowBuilderExtWebSys, window::WindowBuilder,
@@ -108,8 +109,78 @@ fn log_part_resolution(alias: PartAlias, result: Result<(), ResolutionError>) {
     }
 }
 
+struct FrameStats {
+    window_start: Option<f64>,
+    frames: u32,
+    cpu_ms: f64,
+}
+
+impl FrameStats {
+    const WINDOW_MS: f64 = 500.0;
+
+    fn new() -> Self {
+        Self {
+            window_start: None,
+            frames: 0,
+            cpu_ms: 0.0,
+        }
+    }
+
+    fn record(&mut self, now: f64, cpu_ms: f64) -> Option<(f64, f64, f64)> {
+        let Some(start) = self.window_start else {
+            self.window_start = Some(now);
+            return None;
+        };
+        self.frames += 1;
+        self.cpu_ms += cpu_ms;
+        let elapsed = now - start;
+        if elapsed < Self::WINDOW_MS {
+            return None;
+        }
+        let frames = f64::from(self.frames);
+        let result = (
+            elapsed / frames,
+            frames * 1000.0 / elapsed,
+            self.cpu_ms / frames,
+        );
+        self.window_start = Some(now);
+        self.frames = 0;
+        self.cpu_ms = 0.0;
+        Some(result)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+fn set_low_spec_query(low_spec: bool) {
+    let window = web_sys::window().unwrap();
+    let Ok(href) = window.location().href() else {
+        return;
+    };
+    let Ok(mut url) = Url::parse(&href) else {
+        return;
+    };
+    let pairs = url
+        .query_pairs()
+        .filter(|(key, _)| key != "lowspec")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect::<Vec<_>>();
+    url.set_query(None);
+    if !pairs.is_empty() || low_spec {
+        let mut query = url.query_pairs_mut();
+        query.extend_pairs(pairs);
+        if low_spec {
+            query.append_key_only("lowspec");
+        }
+    }
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(url.as_str()));
+    }
+}
+
 #[wasm_bindgen]
-#[allow(clippy::await_holding_refcell_ref)]
 pub async fn run(path: JsValue) -> JsValue {
     panic::set_hook(Box::new(console_error_panic_hook::hook));
 
@@ -149,6 +220,12 @@ pub async fn run(path: JsValue) -> JsValue {
 
     let mut location = Url::parse(&web_window.location().href().unwrap()).unwrap();
     location.set_fragment(None);
+    // `?lowspec` selects the low-spec pipeline.
+    let mode = if location.query_pairs().any(|(key, _)| key == "lowspec") {
+        RenderingMode::LowSpec
+    } else {
+        RenderingMode::Standard
+    };
 
     let loader = Rc::new(HttpLoader::new(
         Some(location.join("ldraw/").unwrap()),
@@ -171,6 +248,9 @@ pub async fn run(path: JsValue) -> JsValue {
         Rc::clone(&loader),
         Rc::clone(&colors),
         ANTIALIAS,
+        mode,
+        // web doesn't support HDR yet
+        None,
     )
     .await
     {
@@ -219,12 +299,13 @@ pub async fn run(path: JsValue) -> JsValue {
                 }
             };
 
-            if let Err(err) = app
-                .borrow_mut()
-                .set_document(Arc::clone(&cache), &document, &log_part_resolution)
+            let model_loader = app.borrow().model_loader();
+            match model_loader
+                .load(Arc::clone(&cache), &document, &log_part_resolution)
                 .await
             {
-                console_error!("Could not load model: {}", err);
+                Ok(loaded) => app.borrow_mut().apply_document(loaded),
+                Err(err) => console_error!("Could not load model: {}", err),
             }
             cache
                 .write()
@@ -305,6 +386,27 @@ pub async fn run(path: JsValue) -> JsValue {
     }
 
     {
+        let toggle = web_document
+            .get_element_by_id("low-spec")
+            .unwrap()
+            .dyn_into::<HtmlInputElement>()
+            .unwrap();
+        toggle.set_checked(mode == RenderingMode::LowSpec);
+        let app = Rc::clone(&app);
+        let toggle_ = toggle.clone();
+        let closure = EventListener::new(&toggle, "change", move |_event| {
+            let mode = if toggle_.checked() {
+                RenderingMode::LowSpec
+            } else {
+                RenderingMode::Standard
+            };
+            app.borrow_mut().set_mode(mode);
+            set_low_spec_query(mode == RenderingMode::LowSpec);
+        });
+        closure.forget();
+    }
+
+    {
         let window = web_sys::window().unwrap();
         let app = Rc::clone(&app);
         let closure = Closure::wrap(Box::new(move |_event: web_sys::UiEvent| {
@@ -341,6 +443,8 @@ pub async fn run(path: JsValue) -> JsValue {
         let new_doc = Rc::clone(&new_doc);
         let web_document = web_document.clone();
         let cache = Arc::clone(&cache);
+        let mut frame_stats = FrameStats::new();
+        let mut shown_mode = None;
 
         event_loop
             .run(move |event, _target| match event {
@@ -365,13 +469,41 @@ pub async fn run(path: JsValue) -> JsValue {
                                         next_button.set_class_name("");
                                     }
 
-                                    let stats = web_document.get_element_by_id("stats").unwrap();
-                                    let stats = JsCast::dyn_ref::<HtmlDivElement>(&stats).unwrap();
-                                    stats.set_inner_html(&format!(
-                                        "Rendering backend: {}<br />{} msecs",
-                                        app_.adapter_info.backend.to_str(),
-                                        duration.as_millis(),
-                                    ));
+                                    let mode = app_.mode();
+                                    let low_spec = mode == RenderingMode::LowSpec;
+                                    if shown_mode != Some(mode) {
+                                        frame_stats.reset();
+                                    }
+                                    let timing = frame_stats
+                                        .record(perf.now(), duration.as_secs_f64() * 1000.0);
+                                    if timing.is_some() || shown_mode != Some(mode) {
+                                        let timing = match timing {
+                                            Some((frame_ms, fps, cpu_ms)) => format!(
+                                                "{frame_ms:.1} ms/frame ({fps:.0} fps), CPU {cpu_ms:.1} ms"
+                                            ),
+                                            None => "measuring...".to_owned(),
+                                        };
+                                        let stats =
+                                            web_document.get_element_by_id("stats").unwrap();
+                                        let stats =
+                                            JsCast::dyn_ref::<HtmlDivElement>(&stats).unwrap();
+                                        stats.set_inner_html(&format!(
+                                            "Rendering backend: {} ({})<br />{}",
+                                            app_.adapter_info.backend.to_str(),
+                                            if low_spec { "low-spec" } else { "standard" },
+                                            timing,
+                                        ));
+                                        shown_mode = Some(mode);
+                                    }
+
+                                    if let Some(toggle) = web_document
+                                        .get_element_by_id("low-spec")
+                                        .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                                        && toggle.checked() != low_spec
+                                    {
+                                        toggle.set_checked(low_spec);
+                                        set_low_spec_query(low_spec);
+                                    }
                                 }
                                 Err(SurfaceError::Lost | SurfaceError::Outdated) => {
                                     //app.resize(app.size);
@@ -393,18 +525,18 @@ pub async fn run(path: JsValue) -> JsValue {
                                 let cache = Arc::clone(&cache);
                                 let web_document = web_document.clone();
 
+                                let model_loader = app_.model_loader();
                                 spawn_local(async move {
-                                    if let Err(err) = app
-                                        .borrow_mut()
-                                        .set_document(
-                                            Arc::clone(&cache),
-                                            &document,
-                                            &log_part_resolution,
-                                        )
+                                    match model_loader
+                                        .load(Arc::clone(&cache), &document, &log_part_resolution)
                                         .await
                                     {
-                                        console_error!("Could not reload model: {}", err);
-                                    };
+                                        Ok(loaded) => app.borrow_mut().apply_document(loaded),
+                                        Err(err) => {
+                                            console_error!("Could not reload model: {}", err);
+                                            return;
+                                        }
+                                    }
 
                                     cache
                                         .write()

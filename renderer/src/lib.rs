@@ -1,8 +1,10 @@
 pub mod display_list;
 mod entity;
 pub mod error;
+pub mod material;
 pub mod part;
 pub mod pipeline;
+pub mod postprocess;
 pub mod projection;
 pub mod util;
 

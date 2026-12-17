@@ -43,6 +43,14 @@
             font-size: 10px;
         }
 
+        #render-mode {
+            position: fixed;
+            bottom: 0;
+            left: 40px;
+            font-size: 12px;
+            user-select: none;
+        }
+
         #footer-right {
             position: fixed;
             bottom: 0;
@@ -179,6 +187,9 @@
         </div>
     </div>
     <div id="stats"></div>
+    <label id="render-mode" title="Phong shading, no post-processing, 2x MSAA. Shortcut: L">
+        <input type="checkbox" id="low-spec"> Low-spec rendering
+    </label>
     <div id="footer-right">This is a proof-of-concept technical demo. Built with <a
             href="https://www.rust-lang.org">Rust</a> + <a href="https://webassembly.org">WebAssembly</a>. <a
             href="https://github.com/segfault87/ldraw.rs">GitHub</a></div>

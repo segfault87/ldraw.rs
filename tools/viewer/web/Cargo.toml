@@ -37,6 +37,8 @@ features = [
     'HtmlButtonElement',
     'HtmlCanvasElement',
     'HtmlDivElement',
+    'HtmlInputElement',
+    'History',
     'HtmlSelectElement',
     'HtmlTextAreaElement',
     'MouseEvent',

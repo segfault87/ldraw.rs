@@ -9,14 +9,17 @@ use std::{
 
 use cgmath::SquareMatrix;
 use ldraw::{
-    color::{Color, ColorCatalog, ColorReference},
     Matrix4, PartAlias, Vector4,
+    color::{Color, ColorCatalog, ColorReference},
 };
 use ldraw_ir::model::{GroupId, Model, Object, ObjectGroup, ObjectId, ObjectInstance};
 use uuid::Uuid;
 use wgpu::util::DeviceExt;
 
-use crate::{Entity, GpuUpdate, GpuUpdateResult};
+use crate::{
+    Entity, GpuUpdate, GpuUpdateResult,
+    material::{GpuMaterial, ShaderPath, ShadingMaterial},
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -24,6 +27,9 @@ struct InstanceData {
     model_matrix: [[f32; 4]; 4],
     color: [f32; 4],
     edge_color: [f32; 4],
+    material_color: [f32; 4],
+    material_params: [f32; 4],
+    material: u32,
 }
 
 impl InstanceData {
@@ -38,11 +44,26 @@ impl InstanceData {
     pub fn get_edge_color(&self) -> Vector4 {
         self.edge_color.into()
     }
+
+    pub fn get_material(&self) -> ShadingMaterial {
+        ShadingMaterial::from_gpu(&GpuMaterial {
+            id: self.material,
+            color: self.material_color,
+            params: self.material_params,
+        })
+    }
+
+    fn set_material(&mut self, material: ShadingMaterial) {
+        let gpu = material.to_gpu();
+        self.material = gpu.id;
+        self.material_color = gpu.color;
+        self.material_params = gpu.params;
+    }
 }
 
 #[derive(Debug)]
 struct InstanceTransaction<K> {
-    rows_to_insert: HashMap<K, (Matrix4, Vector4, Vector4)>,
+    rows_to_insert: HashMap<K, (Matrix4, Vector4, Vector4, ShadingMaterial)>,
     rows_to_remove: Vec<K>,
     changed_indices: Vec<usize>,
 }
@@ -126,6 +147,23 @@ impl<K, G> Instances<K, G> {
                     shader_location: 15,
                     format: wgpu::VertexFormat::Float32x4,
                 },
+                // Locations must stay below 16 (WebGL2's attribute limit) and must not clash
+                // with any vertex buffer (optional edges use 0..=4).
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 24]>() as wgpu::BufferAddress,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 28]>() as wgpu::BufferAddress,
+                    shader_location: 8,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 32]>() as wgpu::BufferAddress,
+                    shader_location: 9,
+                    format: wgpu::VertexFormat::Uint32,
+                },
             ],
         }
     }
@@ -143,10 +181,8 @@ impl<K, G: Display> Instances<K, G> {
     }
 }
 
-impl<
-        K: Clone + Debug + Eq + PartialEq + Hash + Display,
-        G: Clone + Eq + PartialEq + Hash + Display,
-    > Instances<K, G>
+impl<K: Clone + Debug + Eq + PartialEq + Hash + Display, G: Clone + Eq + PartialEq + Hash + Display>
+    Instances<K, G>
 {
     pub fn new(group: G) -> Self {
         Self {
@@ -168,12 +204,14 @@ pub enum InstanceOps<K> {
         matrix: Matrix4,
         color: Vector4,
         edge_color: Vector4,
+        material: ShadingMaterial,
     },
     Update {
         key: K,
         matrix: Matrix4,
         color: Vector4,
         edge_color: Vector4,
+        material: ShadingMaterial,
     },
     UpdateMatrix {
         key: K,
@@ -183,6 +221,7 @@ pub enum InstanceOps<K> {
         key: K,
         color: Vector4,
         edge_color: Vector4,
+        material: ShadingMaterial,
     },
     UpdateAlpha {
         key: K,
@@ -204,8 +243,10 @@ impl<K: Clone + Eq + PartialEq + Hash + Debug, G: Display> GpuUpdate for Instanc
                 matrix,
                 color,
                 edge_color,
+                material,
             } => {
-                tr.rows_to_insert.insert(key, (matrix, color, edge_color));
+                tr.rows_to_insert
+                    .insert(key, (matrix, color, edge_color, material));
             }
             InstanceOps::Remove(key) => {
                 tr.rows_to_insert.remove(&key);
@@ -216,17 +257,20 @@ impl<K: Clone + Eq + PartialEq + Hash + Debug, G: Display> GpuUpdate for Instanc
                 matrix,
                 color,
                 edge_color,
+                material,
             } => {
                 if let Some(entry_idx) = self.index.get(&key).cloned() {
                     let data = &mut self.instance_data[entry_idx];
                     data.model_matrix = matrix.into();
                     data.color = color.into();
                     data.edge_color = edge_color.into();
+                    data.set_material(material);
                     tr.changed_indices.push(entry_idx);
                 } else if let Some(entry) = tr.rows_to_insert.get_mut(&key) {
                     entry.0 = matrix;
                     entry.1 = color;
                     entry.2 = edge_color;
+                    entry.3 = material;
                 }
             }
             InstanceOps::UpdateMatrix { key, matrix } => {
@@ -242,15 +286,18 @@ impl<K: Clone + Eq + PartialEq + Hash + Debug, G: Display> GpuUpdate for Instanc
                 key,
                 color,
                 edge_color,
+                material,
             } => {
                 if let Some(entry_idx) = self.index.get(&key).cloned() {
                     let data = &mut self.instance_data[entry_idx];
                     data.color = color.into();
                     data.edge_color = edge_color.into();
+                    data.set_material(material);
                     tr.changed_indices.push(entry_idx);
                 } else if let Some(entry) = tr.rows_to_insert.get_mut(&key) {
                     entry.1 = color;
                     entry.2 = edge_color;
+                    entry.3 = material;
                 }
             }
             InstanceOps::UpdateAlpha { key, alpha } => {
@@ -283,24 +330,30 @@ impl<K: Clone + Eq + PartialEq + Hash + Debug, G: Display> GpuUpdate for Instanc
             .collect::<Vec<_>>();
         rows_to_remove.sort_by_key(|v| std::cmp::Reverse(v.1));
 
-        for (key, (matrix, color, edge_color)) in tr.rows_to_insert.into_iter() {
+        for (key, (matrix, color, edge_color, material)) in tr.rows_to_insert.into_iter() {
             if let Some((old_key, idx_to_reuse)) = rows_to_remove.pop() {
                 // Take over removed rows and fill with inserted ones if available
                 let data = &mut self.instance_data[idx_to_reuse];
                 data.model_matrix = matrix.into();
                 data.color = color.into();
                 data.edge_color = edge_color.into();
+                data.set_material(material);
                 self.index.remove(&old_key);
                 self.index.insert(key, idx_to_reuse);
                 tr.changed_indices.push(idx_to_reuse);
             } else {
                 // Insert new rows
                 layout_changed = true;
-                self.instance_data.push(InstanceData {
+                let mut data = InstanceData {
                     model_matrix: matrix.into(),
                     color: color.into(),
                     edge_color: edge_color.into(),
-                });
+                    material_color: [0.0; 4],
+                    material_params: [0.0; 4],
+                    material: 0,
+                };
+                data.set_material(material);
+                self.instance_data.push(data);
                 self.index.insert(key, self.instance_data.len() - 1);
             }
         }
@@ -360,7 +413,18 @@ impl GroupKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct Group<G>(GroupKind, G);
+struct Group<G>(GroupKind, ShaderPath, G);
+
+impl<G> Group<G> {
+    fn new(translucent: bool, path: ShaderPath, id: G) -> Self {
+        let kind = if translucent {
+            GroupKind::Translucent
+        } else {
+            GroupKind::Opaque
+        };
+        Self(kind, path, id)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct DisplayList<K, G> {
@@ -379,13 +443,21 @@ impl<K, G> DisplayList<K, G> {
     pub fn iter(&self) -> impl Iterator<Item = (&G, bool, &Entity<Instances<K, G>>)> {
         self.map
             .iter()
-            .map(|(k, v)| (&k.1, matches!(k.0, GroupKind::Translucent), v))
+            .map(|(k, v)| (&k.2, matches!(k.0, GroupKind::Translucent), v))
+    }
+
+    pub fn iter_with_shader_path(
+        &self,
+    ) -> impl Iterator<Item = (&G, bool, ShaderPath, &Entity<Instances<K, G>>)> {
+        self.map
+            .iter()
+            .map(|(k, v)| (&k.2, matches!(k.0, GroupKind::Translucent), k.1, v))
     }
 
     pub fn iter_opaque(&self) -> impl Iterator<Item = (&G, &Entity<Instances<K, G>>)> {
         self.map.iter().filter_map(|(k, v)| {
             if matches!(k.0, GroupKind::Opaque) {
-                Some((&k.1, v))
+                Some((&k.2, v))
             } else {
                 None
             }
@@ -395,7 +467,7 @@ impl<K, G> DisplayList<K, G> {
     pub fn iter_translucent(&self) -> impl Iterator<Item = (&G, &Entity<Instances<K, G>>)> {
         self.map.iter().filter_map(|(k, v)| {
             if matches!(k.0, GroupKind::Translucent) {
-                Some((&k.1, v))
+                Some((&k.2, v))
             } else {
                 None
             }
@@ -403,15 +475,13 @@ impl<K, G> DisplayList<K, G> {
     }
 }
 
-impl<
-        K: Clone + Debug + Eq + PartialEq + Hash + Display,
-        G: Clone + Eq + PartialEq + Hash + Display,
-    > DisplayList<K, G>
+impl<K: Clone + Debug + Eq + PartialEq + Hash + Display, G: Clone + Eq + PartialEq + Hash + Display>
+    DisplayList<K, G>
 {
     fn get_or_create(&mut self, group: Group<G>) -> &mut Entity<Instances<K, G>> {
         self.map
             .entry(group.clone())
-            .or_insert_with(|| Instances::new(group.1).into())
+            .or_insert_with(|| Instances::new(group.2).into())
     }
 
     pub fn get_by_key(&self, k: &K) -> Option<&Entity<Instances<K, G>>> {
@@ -523,6 +593,7 @@ pub struct DisplayListOpsReinstantiate<G, K> {
     matrix: Matrix4,
     color: Vector4,
     edge_color: Vector4,
+    material: ShadingMaterial,
 }
 
 pub enum DisplayListOps<K, G> {
@@ -556,10 +627,8 @@ pub enum DisplayListOps<K, G> {
     _Reinstantiate(DisplayListOpsReinstantiate<G, K>),
 }
 
-impl<
-        K: Clone + Debug + Eq + PartialEq + Hash + Display,
-        G: Clone + Eq + PartialEq + Hash + Display,
-    > GpuUpdate for DisplayList<K, G>
+impl<K: Clone + Debug + Eq + PartialEq + Hash + Display, G: Clone + Eq + PartialEq + Hash + Display>
+    GpuUpdate for DisplayList<K, G>
 {
     type Mutator = DisplayListOps<K, G>;
 
@@ -580,11 +649,11 @@ impl<
                 } else {
                     let is_translucent = main_color.w < 1.0 || alpha.unwrap_or(1.0) < 1.0;
 
-                    let group = if is_translucent {
-                        Group(GroupKind::Translucent, group)
-                    } else {
-                        Group(GroupKind::Opaque, group)
-                    };
+                    let group = Group::new(
+                        is_translucent,
+                        ShadingMaterial::of(&color).shader_path(),
+                        group,
+                    );
 
                     self.lookup_table.insert(key.clone(), group.clone());
 
@@ -602,19 +671,16 @@ impl<
                             matrix,
                             color: main_color,
                             edge_color,
+                            material: ShadingMaterial::of(&color),
                         })
                         .into()
                 }
             }
             DisplayListOps::Update { key, matrix, color } => {
                 if let Some(group) = self.lookup_table.get(&key) {
-                    if group.0.is_translucent() != color.is_translucent() {
-                        let id = group.1.clone();
-                        let new_group = if color.is_translucent() {
-                            Group(GroupKind::Translucent, id)
-                        } else {
-                            Group(GroupKind::Opaque, id)
-                        };
+                    let path = ShadingMaterial::of(&color).shader_path();
+                    if group.0.is_translucent() != color.is_translucent() || group.1 != path {
+                        let new_group = Group::new(color.is_translucent(), path, group.2.clone());
 
                         GpuUpdateResult::AdditionalMutations {
                             modified: false,
@@ -625,6 +691,7 @@ impl<
                                     matrix,
                                     color: color.color.into(),
                                     edge_color: color.edge.into(),
+                                    material: ShadingMaterial::of(&color),
                                 },
                             )],
                         }
@@ -635,6 +702,7 @@ impl<
                                 matrix,
                                 color: color.color.into(),
                                 edge_color: color.edge.into(),
+                                material: ShadingMaterial::of(&color),
                             })
                             .into()
                     } else {
@@ -652,12 +720,7 @@ impl<
                     .and_then(|g| self.map.get_mut(g).map(|v| (g.clone(), v)))
                 {
                     if group.0.is_translucent() != is_translucent {
-                        let id = group.1.clone();
-                        let group = if is_translucent {
-                            Group(GroupKind::Translucent, id)
-                        } else {
-                            Group(GroupKind::Opaque, id)
-                        };
+                        let group = Group::new(is_translucent, group.1, group.2.clone());
 
                         let Some(index) = instances.get().index.get(&key) else {
                             return GpuUpdateResult::NotModified;
@@ -679,6 +742,7 @@ impl<
                                     matrix: instance.get_matrix(),
                                     color,
                                     edge_color,
+                                    material: instance.get_material(),
                                 },
                             )],
                         }
@@ -699,13 +763,9 @@ impl<
                     .get(&key)
                     .and_then(|g| self.map.get_mut(g).map(|v| (g.clone(), v)))
                 {
-                    if group.0.is_translucent() != color.is_translucent() {
-                        let id = group.1.clone();
-                        let group = if color.is_translucent() {
-                            Group(GroupKind::Translucent, id)
-                        } else {
-                            Group(GroupKind::Opaque, id)
-                        };
+                    let path = ShadingMaterial::of(&color).shader_path();
+                    if group.0.is_translucent() != color.is_translucent() || group.1 != path {
+                        let group = Group::new(color.is_translucent(), path, group.2.clone());
 
                         let Some(index) = instances.get().index.get(&key) else {
                             return GpuUpdateResult::NotModified;
@@ -722,6 +782,7 @@ impl<
                                     matrix: instance.get_matrix(),
                                     color: color.color.into(),
                                     edge_color: color.edge.into(),
+                                    material: ShadingMaterial::of(&color),
                                 },
                             )],
                         }
@@ -731,6 +792,7 @@ impl<
                                 key,
                                 color: color.color.into(),
                                 edge_color: color.edge.into(),
+                                material: ShadingMaterial::of(&color),
                             })
                             .into()
                     } else {
@@ -778,6 +840,7 @@ impl<
                 matrix,
                 color,
                 edge_color,
+                material,
             }) => {
                 let Some(prev_group) = self.lookup_table.remove(&key) else {
                     return GpuUpdateResult::NotModified;
@@ -796,6 +859,7 @@ impl<
                         matrix,
                         color,
                         edge_color,
+                        material,
                     })
                 {
                     self.lookup_table.insert(key.clone(), group);

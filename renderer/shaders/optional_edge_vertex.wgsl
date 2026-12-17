@@ -32,6 +32,14 @@ struct VertexOutput {
     @location(1) discardFlag: f32,
 }
 
+// LDraw colors are sRGB-encoded; lighting and blending happen in linear space and the
+// sRGB render target encodes the result.
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
 @vertex
 fn vs(
     vertex: VertexInput,
@@ -81,6 +89,7 @@ fn vs(
     } else {
         out.color = color;
     }
+    out.color = vec4<f32>(srgbToLinear(out.color.rgb), out.color.a);
 
     var mvPosition = vec4<f32>(vertex.position, 1.0);
     mvPosition = mvMatrix * mvPosition;

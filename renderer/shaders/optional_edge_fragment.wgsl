@@ -9,5 +9,6 @@ fn fs(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    return in.color;
+    // Premultiplied alpha, as the post-processing pass treats alpha as coverage.
+    return encodeSceneColor(vec4<f32>(in.color.rgb * in.color.a, in.color.a));
 }
