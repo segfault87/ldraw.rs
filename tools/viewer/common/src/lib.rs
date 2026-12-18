@@ -664,7 +664,7 @@ impl<L: LibraryLoader> App<L> {
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| f.has_srgb_suffix())
             .unwrap_or(surface_caps.formats[0]);
         let hdr = hdr.filter(|_| surface_caps.formats.contains(&HdrSettings::SURFACE_FORMAT));
         let (surface_format, render_format, display_range) =
@@ -679,6 +679,7 @@ impl<L: LibraryLoader> App<L> {
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![render_format],
             desired_maximum_frame_latency: 2,
+            color_space: Default::default(),
         };
         surface.configure(&device, &config);
 
@@ -877,7 +878,7 @@ impl<L: LibraryLoader> App<L> {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
+        self.queue.present(output);
 
         Ok(now.elapsed())
     }

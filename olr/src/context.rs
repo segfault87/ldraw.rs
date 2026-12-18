@@ -56,6 +56,7 @@ impl Context {
                 power_preference: wgpu::PowerPreference::default(),
                 force_fallback_adapter: false,
                 compatible_surface: None,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|_| ContextCreationError::NoAdapterFound)?;
@@ -70,6 +71,7 @@ impl Context {
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: Default::default(),
+                default_queue: Default::default(),
             })
             .await?;
 
@@ -88,6 +90,7 @@ impl Context {
                 usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 label: Some("Render framebuffer"),
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
 
@@ -229,7 +232,9 @@ impl Context {
                 .expect("Polling from GPU failed");
             rx.receive().await.unwrap().unwrap();
 
-            buffer_slice.get_mapped_range()
+            buffer_slice
+                .get_mapped_range()
+                .expect("Failed to map output buffer")
         };
 
         let bounds = bounds

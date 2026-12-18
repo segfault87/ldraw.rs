@@ -17,4 +17,4 @@ uuid.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
-naga = { version = "29", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }

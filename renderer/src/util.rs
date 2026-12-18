@@ -34,6 +34,7 @@ pub async fn request_device(
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: Default::default(),
+                default_queue: Default::default(),
             })
             .await
         {

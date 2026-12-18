@@ -276,7 +276,10 @@ impl DefaultMeshRenderingPipeline {
             vertex: wgpu::VertexState {
                 module: &vertex_shader,
                 entry_point: Some(vertex_entry_point),
-                buffers: &[MeshBuffer::desc(), Instances::<i32, i32>::desc()],
+                buffers: &[
+                    Some(MeshBuffer::desc()),
+                    Some(Instances::<i32, i32>::desc()),
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -390,7 +393,10 @@ impl NoShadingMeshRenderingPipeline {
             vertex: wgpu::VertexState {
                 module: &vertex_shader,
                 entry_point: Some("vs"),
-                buffers: &[MeshBuffer::desc(), Instances::<i32, i32>::desc()],
+                buffers: &[
+                    Some(MeshBuffer::desc()),
+                    Some(Instances::<i32, i32>::desc()),
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -502,7 +508,10 @@ impl EdgeRenderingPipeline {
             vertex: wgpu::VertexState {
                 module: &vertex_shader,
                 entry_point: Some("vs"),
-                buffers: &[EdgeBuffer::desc(), Instances::<i32, i32>::desc()],
+                buffers: &[
+                    Some(EdgeBuffer::desc()),
+                    Some(Instances::<i32, i32>::desc()),
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -621,7 +630,10 @@ impl OptionalEdgeRenderingPipeline {
             vertex: wgpu::VertexState {
                 module: &vertex_shader,
                 entry_point: Some("vs"),
-                buffers: &[OptionalEdgeBuffer::desc(), Instances::<i32, i32>::desc()],
+                buffers: &[
+                    Some(OptionalEdgeBuffer::desc()),
+                    Some(Instances::<i32, i32>::desc()),
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -731,7 +743,7 @@ impl ObjectSelectionRenderingPipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                buffers: &[MeshBuffer::desc(), SelectionInstances::desc()],
+                buffers: &[Some(MeshBuffer::desc()), Some(SelectionInstances::desc())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -782,6 +794,7 @@ impl ObjectSelectionRenderingPipeline {
             sample_count: 1,
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let framebuffer_texture_view =
@@ -800,6 +813,7 @@ impl ObjectSelectionRenderingPipeline {
             sample_count: 1,
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let depth_texture_view = depth_texture.create_view(&TextureViewDescriptor::default());
@@ -1311,7 +1325,7 @@ impl RenderingPipelineManager {
                 h = 1;
             }
 
-            let slice = buffer_slice.get_mapped_range();
+            let slice = buffer_slice.get_mapped_range()?;
             let chunks = slice.chunks(bytes_per_row as usize);
 
             let mut matches = HashSet::new();
